@@ -17,6 +17,7 @@ const GRACE_MS: u64 = 20_000;
 const CONN_GRACE_MS: u64 = 4_000;
 
 type ConnKey = (std::net::IpAddr, u16, u16);
+type Snapshot = HashMap<u32, (String, Vec<Conn>)>;
 
 /// lock the shared aggregator, recovering the guard if the ETW callback thread
 /// panicked while holding it. the accumulator is just byte counters, so a
@@ -72,7 +73,7 @@ impl Tracker {
         }
     }
 
-    fn snapshot(&mut self) -> HashMap<u32, (String, Vec<Conn>)> {
+    fn snapshot(&mut self) -> Snapshot {
         #[cfg(has_platform)]
         {
             self.conns.by_pid()
@@ -85,14 +86,13 @@ impl Tracker {
 
     /// current connections per PID, each held for a short grace past its last
     /// sighting so the UI list stays stable instead of flickering every tick
-    fn connections(&mut self, now: u64) -> HashMap<u32, (String, Vec<Conn>)> {
-        let fresh = self.snapshot();
-        for (pid, (path, conns)) in &fresh {
-            self.pid_path.insert(*pid, path.clone());
-            let hist = self.conn_history.entry(*pid).or_default();
+    fn connections(&mut self, now: u64, fresh: Snapshot) -> Snapshot {
+        for (pid, (path, conns)) in fresh {
+            self.pid_path.insert(pid, path);
+            let hist = self.conn_history.entry(pid).or_default();
             for c in conns {
                 let key = (c.remote.addr, c.remote.port, c.local_port);
-                hist.insert(key, (c.clone(), now));
+                hist.insert(key, (c, now));
             }
         }
         // age out stale connections and empty pids
@@ -123,7 +123,12 @@ impl Tracker {
         }
         self.ticks = self.ticks.wrapping_add(1);
 
-        let conns_by_pid = self.connections(now);
+        let fresh = self.snapshot();
+        self.tick_from_snapshot(now, fresh)
+    }
+
+    fn tick_from_snapshot(&mut self, now: u64, fresh: Snapshot) -> StatsTick {
+        let mut conns_by_pid = self.connections(now, fresh);
 
         {
             let mut a = lock_agg(&self.agg);
@@ -168,9 +173,11 @@ impl Tracker {
         let mut expired: Vec<u32> = Vec::new();
 
         for ps in pid_samples {
+            // The aggregator emits each PID once. History has its own copy;
+            // this tick can take its vector instead of cloning every hostname.
             let mut conns = conns_by_pid
-                .get(&ps.pid)
-                .map(|(_, c)| c.clone())
+                .remove(&ps.pid)
+                .map(|(_, conns)| conns)
                 .unwrap_or_default();
             for conn in &mut conns {
                 if let Some(rate) = conn_rates.get(&(conn.remote.addr, conn.local_port)) {
@@ -293,4 +300,48 @@ struct AppAcc {
     online: bool,
     connections: u32,
     procs: Vec<ProcSample>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_core::{ConnState, Direction, Endpoint, Protocol};
+
+    #[test]
+    fn refreshing_and_expiring_connections_leave_previous_ticks_intact() {
+        let agg = Arc::new(Mutex::new(Aggregator::new(std::time::Instant::now())));
+        #[cfg(has_platform)]
+        let mut tracker = Tracker::new(agg, crate::platform::new_map());
+        #[cfg(not(has_platform))]
+        let mut tracker = Tracker::new(agg);
+
+        let snapshot = |host: &str| {
+            let conn = Conn {
+                remote: Endpoint {
+                    addr: "192.0.2.1".parse().unwrap(),
+                    port: 443,
+                    protocol: Protocol::Tcp,
+                },
+                host: Some(host.to_owned()),
+                local_port: 51000,
+                direction: Direction::Outbound,
+                state: ConnState::Active,
+                rate_sent: 0,
+                rate_recv: 0,
+            };
+            Snapshot::from([(7, ("fixture".to_owned(), vec![conn]))])
+        };
+
+        let first = tracker.tick_from_snapshot(0, snapshot("first.example"));
+        let second = tracker.tick_from_snapshot(10, snapshot("second.example"));
+        let retained = tracker.tick_from_snapshot(10 + CONN_GRACE_MS, Snapshot::new());
+        let expired = tracker.tick_from_snapshot(11 + CONN_GRACE_MS, Snapshot::new());
+        assert_eq!(first.apps[0].hosts, ["first.example"]);
+        assert_eq!(second.apps[0].hosts, ["second.example"]);
+        assert_eq!(retained.apps, second.apps);
+        assert!(expired.apps[0].processes[0].conns.is_empty());
+        assert!(!expired.apps[0].online);
+        let gone = tracker.tick_from_snapshot(12 + CONN_GRACE_MS + GRACE_MS, Snapshot::new());
+        assert!(gone.apps.is_empty());
+    }
 }

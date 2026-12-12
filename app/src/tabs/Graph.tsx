@@ -1,4 +1,4 @@
-import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, Index, Show } from "solid-js";
 import { invoke } from "../lib/host";
 import { BandwidthGraph, type Sample } from "../components/BandwidthGraph";
 import { AppIcon } from "../components/AppIcon";
@@ -117,36 +117,37 @@ export function Graph() {
 
       <Show when={engine.adapters().length > 0}>
         <div class="tiles adapters">
-          <For each={engine.adapters()}>
+          <Index each={engine.adapters()}>
             {(a) => (
               <div class="tile">
-                <div class="k">{adapterLabel(a.kind)}</div>
-                <div class="v">{rate(a.rate_recv + a.rate_sent)}</div>
+                <div class="k">{adapterLabel(a().kind)}</div>
+                <div class="v">{rate(a().rate_recv + a().rate_sent)}</div>
                 <div class="sub">
-                  <span class="dn">↓ {rate(a.rate_recv)}</span>
-                  <span class="up">↑ {rate(a.rate_sent)}</span>
+                  <span class="dn">↓ {rate(a().rate_recv)}</span>
+                  <span class="up">↑ {rate(a().rate_sent)}</span>
                 </div>
               </div>
             )}
-          </For>
+          </Index>
         </div>
       </Show>
 
       <div class="top-apps">
         <div class="label">top consumers</div>
-        <For each={top()} fallback={<div class="picker-empty">no traffic right now</div>}>
+        <Index each={top()} fallback={<div class="picker-empty">no traffic right now</div>}>
           {(a) => (
             <div class="top-row">
-              <AppIcon path={a.app} />
-              <span class="name">{a.name}</span>
-              <div class="meter"><span style={{ width: `${(a.total / topPeak()) * 100}%` }} /></div>
+              <AppIcon path={a().app} />
+              <span class="name">{a().name}</span>
+              {/* A rank can switch apps; never animate from the previous occupant. */}
+              <div class="meter"><span style={{ transition: "none", width: `${(a().total / topPeak()) * 100}%` }} /></div>
               <span class="top-rate">
-                <span class="dn">↓ {rate(a.dn)}</span>
-                <Show when={a.up > 0}><span class="up">↑ {rate(a.up)}</span></Show>
+                <span class="dn">↓ {rate(a().dn)}</span>
+                <Show when={a().up > 0}><span class="up">↑ {rate(a().up)}</span></Show>
               </span>
             </div>
           )}
-        </For>
+        </Index>
       </div>
     </section>
   );

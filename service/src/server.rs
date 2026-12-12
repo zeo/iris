@@ -768,7 +768,7 @@ async fn handle(
                     // ticks only go to subscribers; alerts always go out
                     Ok(msg) => {
                         if let Some(frame) = outbound_frame(feed, msg) {
-                            transport::write_frame(&mut send, &frame).await?;
+                            transport::write_frame(&mut send, frame.as_ref()).await?;
                         }
                     }
                     Err(RecvError::Lagged(n)) => {
@@ -1161,17 +1161,27 @@ enum Feed {
 
 /// the frame a client on `feed` gets for a broadcast message, if any.
 /// alerts always go out so a decision is never lost
-fn outbound_frame(feed: Feed, msg: ServerMessage) -> Option<ServerMessage> {
-    match (feed, msg) {
-        (_, msg @ ServerMessage::Alert(_)) => Some(msg),
+fn outbound_frame(feed: Feed, mut msg: Arc<ServerMessage>) -> Option<Arc<ServerMessage>> {
+    match (feed, msg.as_ref()) {
+        (_, ServerMessage::Alert(_)) => Some(msg),
         (Feed::Off, _) => None,
-        (Feed::Totals, ServerMessage::Tick(tick)) => Some(ServerMessage::Totals {
-            at_ms: tick.at_ms,
-            total_rate_sent: tick.total_rate_sent,
-            total_rate_recv: tick.total_rate_recv,
-            mode: tick.mode,
-        }),
-        (_, msg) => Some(msg),
+        // A slow tray write must not pin the entire tick in memory.
+        (Feed::Totals, ServerMessage::Tick(tick)) => {
+            let totals = ServerMessage::Totals {
+                at_ms: tick.at_ms,
+                total_rate_sent: tick.total_rate_sent,
+                total_rate_recv: tick.total_rate_recv,
+                mode: tick.mode,
+            };
+            // Reuse the envelope for a lone tray; other readers keep the full tick.
+            if let Some(slot) = Arc::get_mut(&mut msg) {
+                *slot = totals;
+                Some(msg)
+            } else {
+                Some(Arc::new(totals))
+            }
+        }
+        _ => Some(msg),
     }
 }
 
@@ -1244,6 +1254,7 @@ mod feed_tests {
     use super::{outbound_frame, Feed};
     use iris_core::{Alert, AlertKind, AppId, Direction, Endpoint, FirewallMode, Protocol, StatsTick};
     use iris_ipc::message::ServerMessage;
+    use std::sync::Arc;
 
     fn tick() -> ServerMessage {
         ServerMessage::Tick(StatsTick {
@@ -1272,15 +1283,16 @@ mod feed_tests {
             },
             acknowledged: false,
         });
-        assert_eq!(outbound_frame(Feed::Off, tick()), None);
-        assert_eq!(outbound_frame(Feed::Off, alert.clone()), Some(alert));
+        assert_eq!(outbound_frame(Feed::Off, Arc::new(tick())), None);
+        let alert = Arc::new(alert);
+        assert!(Arc::ptr_eq(&outbound_frame(Feed::Off, alert.clone()).unwrap(), &alert));
     }
 
     #[test]
     fn feed_totals_reduces_a_tick_to_its_rates() {
         assert_eq!(
-            outbound_frame(Feed::Totals, tick()),
-            Some(ServerMessage::Totals {
+            outbound_frame(Feed::Totals, Arc::new(tick())).as_deref(),
+            Some(&ServerMessage::Totals {
                 at_ms: 5,
                 total_rate_sent: 10,
                 total_rate_recv: 20,
@@ -1290,14 +1302,28 @@ mod feed_tests {
     }
 
     #[test]
+    fn projecting_totals_preserves_other_readers_full_ticks() {
+        let full = Arc::new(tick());
+        let tray = outbound_frame(Feed::Totals, full.clone()).unwrap();
+        assert_eq!(*full, tick());
+        assert!(matches!(tray.as_ref(), ServerMessage::Totals { at_ms: 5, .. }));
+        let address = Arc::as_ptr(&full);
+        let only = outbound_frame(Feed::Totals, full).unwrap();
+        assert_eq!(Arc::as_ptr(&only), address);
+        assert_eq!(tray, only);
+    }
+
+    #[test]
     fn feed_totals_keeps_other_pushes() {
-        let degraded = ServerMessage::CaptureDegraded { degraded: true };
+        let degraded = Arc::new(ServerMessage::CaptureDegraded { degraded: true });
         assert_eq!(outbound_frame(Feed::Totals, degraded.clone()), Some(degraded));
     }
 
     #[test]
     fn feed_full_passes_the_tick_unchanged() {
-        assert_eq!(outbound_frame(Feed::Full, tick()), Some(tick()));
+        let message = Arc::new(tick());
+        let frame = outbound_frame(Feed::Full, message.clone()).unwrap();
+        assert!(Arc::ptr_eq(&frame, &message));
     }
 }
 
@@ -1435,7 +1461,7 @@ mod answer_tests {
             direction: rule.direction,
         };
         crate::monitor::publish_pending(vec![deny(first)], &store, &engine, &mut last_notified);
-        let Ok(ServerMessage::Alert(answered)) = events.try_recv() else {
+        let Ok(ServerMessage::Alert(answered)) = events.try_recv().map(Arc::unwrap_or_clone) else {
             panic!("expected the first prompt");
         };
         {
@@ -1445,7 +1471,7 @@ mod answer_tests {
         // a person answers well past the one-second per-app throttle
         last_notified.clear();
         crate::monitor::publish_pending(vec![deny(next)], &store, &engine, &mut last_notified);
-        match events.try_recv() {
+        match events.try_recv().map(Arc::unwrap_or_clone) {
             Ok(ServerMessage::Alert(alert)) => Some((answered.id, alert)),
             _ => None,
         }

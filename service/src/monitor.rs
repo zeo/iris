@@ -258,7 +258,7 @@ mod tests {
             &mut last_notified,
         );
 
-        let ServerMessage::Alert(alert) = events.try_recv().unwrap() else {
+        let ServerMessage::Alert(alert) = Arc::unwrap_or_clone(events.try_recv().unwrap()) else {
             panic!("expected alert");
         };
         assert!(matches!(
@@ -299,7 +299,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
         });
-        assert!(matches!(alert, ServerMessage::Alert(_)));
+        assert!(matches!(alert.as_ref(), ServerMessage::Alert(_)));
     }
 
     #[test]
@@ -364,14 +364,14 @@ mod tests {
         };
 
         publish_pending(vec![conn.clone()], &store, &engine, &mut last_notified);
-        let ServerMessage::Alert(alert1) = events.try_recv().unwrap() else {
+        let ServerMessage::Alert(alert1) = Arc::unwrap_or_clone(events.try_recv().unwrap()) else {
             panic!("expected first alert");
         };
 
         // Simulate 1 second later retry
         last_notified.insert((app.clone(), Direction::Outbound), 0);
         publish_pending(vec![conn], &store, &engine, &mut last_notified);
-        let ServerMessage::Alert(alert2) = events.try_recv().unwrap() else {
+        let ServerMessage::Alert(alert2) = Arc::unwrap_or_clone(events.try_recv().unwrap()) else {
             panic!("expected second alert on retry");
         };
 
@@ -395,7 +395,7 @@ mod tests {
         let burst = (0..50).map(|n| denied(443 + n)).collect();
         publish_pending(burst, &store, &engine, &mut HashMap::new());
 
-        assert!(matches!(events.try_recv(), Ok(ServerMessage::Alert(_))));
+        assert!(matches!(events.try_recv().as_deref(), Ok(ServerMessage::Alert(_))));
         assert!(events.try_recv().is_err());
         assert_eq!(store.lock().unwrap().list_prompt_alerts().len(), 1);
     }

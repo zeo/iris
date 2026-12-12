@@ -775,25 +775,29 @@ impl Supervisor {
         &self,
         send: &mut transport::SendHalf,
         streams: &[StreamKind],
-        msg: ServerMessage,
+        msg: Arc<ServerMessage>,
     ) -> anyhow::Result<()> {
-        let event = match msg {
-            ServerMessage::Tick(t) if streams.contains(&StreamKind::Ticks) => {
-                Some(PluginEvent::Tick(t))
-            }
-            ServerMessage::Alert(a) if streams.contains(&StreamKind::Alerts) => {
-                Some(PluginEvent::Alert(a))
-            }
-            _ => None,
+        // Filter before taking ownership. The last reader can move the payload
+        // into the plugin envelope instead of copying every process and socket.
+        let kind = match msg.as_ref() {
+            ServerMessage::Tick(_) => StreamKind::Ticks,
+            ServerMessage::Alert(_) => StreamKind::Alerts,
+            _ => return Ok(()),
         };
-        if let Some(event) = event {
-            tokio::time::timeout(
-                PLUGIN_IO_TIMEOUT,
-                transport::write_frame(send, &HostMessage::Event(event)),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("plugin event write timed out"))??;
+        if !streams.contains(&kind) {
+            return Ok(());
         }
+        let event = match Arc::unwrap_or_clone(msg) {
+            ServerMessage::Tick(tick) => PluginEvent::Tick(tick),
+            ServerMessage::Alert(alert) => PluginEvent::Alert(alert),
+            _ => return Ok(()),
+        };
+        tokio::time::timeout(
+            PLUGIN_IO_TIMEOUT,
+            transport::write_frame(send, &HostMessage::Event(event)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("plugin event write timed out"))??;
         Ok(())
     }
 }

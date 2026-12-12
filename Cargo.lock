@@ -891,6 +891,7 @@ name = "iris-service"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "hashlink",
  "iris-core",
  "iris-ipc",
  "iris-platform-linux",

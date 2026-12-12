@@ -102,8 +102,15 @@ const [version, setVersion] = createSignal<string | null>(null);
 const [mismatch, setMismatch] = createSignal(false);
 const [tick, setTick] = createSignal<StatsTick | null>(null);
 const [ring, setRing] = createSignal<Sample[]>([]);
-// annotations resolved by the engine, keyed by endpoint ip
-const [enrichment, setEnrichment] = createSignal<Map<string, Annotation[]>>(new Map());
+// Most pushes have no full-map reader. Keep point lookups reactive without
+// copying every previous endpoint on every event. Once a caller takes a
+// snapshot, detach it on the next write so earlier snapshots stay stable.
+const [byEndpoint, setByEndpoint] = createSignal(new Map<string, Annotation[]>(), { equals: false });
+let shared = false;
+function enrichment() {
+  shared = true;
+  return byEndpoint();
+}
 // byte capture is down while connections still flow; throughput and usage
 // history are incomplete until the engine recovers the capture session
 const [captureDegraded, setCaptureDegraded] = createSignal(false);
@@ -141,10 +148,10 @@ export function setTickCadence(milliseconds: number) {
 function mergeEnrichment(target: EnrichTarget, annotations: Annotation[]) {
   const ip = endpointIp(target);
   if (!ip) return;
-  setEnrichment((m) => {
-    const next = new Map(m);
-    next.set(ip, annotations);
-    return next;
+  setByEndpoint((current) => {
+    const next = shared ? new Map(current) : current;
+    shared = false;
+    return next.set(ip, annotations);
   });
 }
 
@@ -253,7 +260,7 @@ export const engine = {
   captureDegraded,
   health,
   refreshHealth,
-  annotationsFor: (ip: string): Annotation[] => enrichment().get(ip) ?? [],
+  annotationsFor: (ip: string): Annotation[] => byEndpoint().get(ip) ?? [],
   down: () => tick()?.total_rate_recv ?? 0,
   up: () => tick()?.total_rate_sent ?? 0,
   apps: () => tick()?.apps ?? [],

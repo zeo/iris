@@ -1,4 +1,4 @@
-import { createEffect, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { invoke, openUrl } from "../lib/host";
 import { Icon } from "./Icon";
 import { engine, fetchEnrichment, type Annotation, type Conn } from "../lib/engine";
@@ -25,7 +25,7 @@ export function ConnDetails(props: { app: string; conn: Conn; onClose: () => voi
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
-  const annotations = () => engine.annotationsFor(props.conn.remote.addr);
+  const annotations = createMemo(() => engine.annotationsFor(props.conn.remote.addr));
   const annText = (a: Annotation): string => {
     if ("Text" in a.value) return a.value.Text;
     if ("Badge" in a.value) return a.value.Badge;

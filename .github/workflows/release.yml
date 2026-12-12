@@ -92,7 +92,7 @@ jobs:
           Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My `
             -Password (ConvertTo-SecureString $env:WINDOWS_PFX_PASSWORD -AsPlainText -Force) | Out-Null
           Remove-Item $pfx
-          New-Item -ItemType Directory -Force "$stage\engine","$stage\resources\geo" | Out-Null
+          New-Item -ItemType Directory -Force "$stage\engine" | Out-Null
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signtool) { throw "signtool is unavailable" }
@@ -106,7 +106,6 @@ jobs:
           Copy-Item target\release\iris-engine.exe "$stage\engine\"
           Copy-Item vendor\windivert\WinDivert.dll, vendor\windivert\WinDivert64.sys "$stage\engine\"
           Copy-Item vendor\windivert\LICENSE "$stage\engine\WinDivert-LICENSE.txt"
-          Copy-Item app\src-ceri\resources\geo\dbip-country.mmdb "$stage\resources\geo\"
           $pack = '.rot-installer\target\release\rot-pack.exe'
           $installer = '.rot-installer\target\release\rot-installer.exe'
           function Invoke-RotPack {

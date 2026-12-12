@@ -6,7 +6,8 @@
 
 use iris_core::enrich::ip_scope;
 use iris_core::{Annotation, AnnotationValue, EnrichTarget, Enricher, IpSet, Severity, TargetKind};
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,32 +38,85 @@ impl Enricher for NetworkScope {
     }
 }
 
-/// labels public endpoints with their country from the bundled DB-IP Country
-/// Lite database (CC-BY-4.0). offline: the database is memory-loaded once at
-/// service start, so no lookup ever touches the network.
+// Keep the Windows default in read-only image pages instead of copying the
+// entire country database into private heap memory on every service start.
+#[cfg(windows)]
+const BUNDLED_COUNTRY: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../app/src-ceri/resources/geo/dbip-country.mmdb"
+));
+
+/// labels public endpoints with their country from DB-IP Country Lite
+/// (CC-BY-4.0). All lookups are offline.
 pub struct Geo {
-    reader: Option<maxminddb::Reader<Vec<u8>>>,
+    reader: Option<maxminddb::Reader<Cow<'static, [u8]>>>,
 }
 
 impl Geo {
     pub fn new() -> Self {
-        let reader = Self::locate().and_then(|path| {
-            maxminddb::Reader::open_readfile(&path)
+        Self::from_path(Self::locate().as_deref())
+    }
+
+    fn from_path(path: Option<&Path>) -> Self {
+        let reader = match path {
+            Some(path) => Self::external(path)
+                .map_err(maxminddb::MaxMindDbError::from)
+                .and_then(maxminddb::Reader::from_source)
                 .inspect(|_| tracing::info!("country database loaded from {}", path.display()))
                 .inspect_err(|e| {
                     tracing::warn!("country database at {} unreadable: {e}", path.display())
                 })
-                .ok()
-        });
+                .ok(),
+            #[cfg(windows)]
+            None => maxminddb::Reader::from_source(Cow::Borrowed(BUNDLED_COUNTRY))
+                .inspect_err(|e| tracing::warn!("bundled country database unreadable: {e}"))
+                .ok(),
+            #[cfg(not(windows))]
+            None => None,
+        };
         if reader.is_none() {
-            tracing::warn!("country database not found; endpoints stay without a country");
+            tracing::warn!("country database unavailable; endpoints stay without a country");
         }
         Geo { reader }
     }
 
-    /// an admin-managed override under ProgramData wins; otherwise the database
-    /// ships in the app's resources, next to the engine in dev (target\debug)
-    /// and one level up from engine\ in an installed tree
+    #[cfg(windows)]
+    fn external(path: &Path) -> std::io::Result<Cow<'static, [u8]>> {
+        use std::io::{Read, Seek};
+
+        let mut file = std::fs::File::open(path)?;
+        if file.metadata()?.len() == BUNDLED_COUNTRY.len() as u64 {
+            if Self::matches_bundle(&mut file)? {
+                return Ok(Cow::Borrowed(BUNDLED_COUNTRY));
+            }
+            file.rewind()?;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Cow::Owned(bytes))
+    }
+
+    // Older installs may still have the identical sidecar. Compare in chunks
+    // so an upgrade does not momentarily keep two full databases resident.
+    #[cfg(windows)]
+    fn matches_bundle(reader: &mut impl std::io::Read) -> std::io::Result<bool> {
+        let mut buf = [0; 32 * 1024];
+        for chunk in BUNDLED_COUNTRY.chunks(buf.len()) {
+            let part = &mut buf[..chunk.len()];
+            reader.read_exact(part)?;
+            if part != chunk {
+                return Ok(false);
+            }
+        }
+        Ok(reader.read(&mut buf[..1])? == 0)
+    }
+
+    #[cfg(not(windows))]
+    fn external(path: &Path) -> std::io::Result<Cow<'static, [u8]>> {
+        std::fs::read(path).map(Cow::Owned)
+    }
+
+    /// Keep the existing override order, including sidecars from older installs.
     fn locate() -> Option<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(base) = std::env::var("ProgramData") {
@@ -229,5 +283,33 @@ impl Enricher for Watchlist {
             value: AnnotationValue::Badge("Watched".to_string()),
             severity: Severity::Danger,
         }]
+    }
+}
+
+#[cfg(all(test, windows))]
+mod geo_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_country_is_readable_without_a_sidecar() {
+        let geo = Geo::from_path(None);
+        let sample = EnrichTarget::Endpoint("8.8.8.8".parse().unwrap());
+        assert_eq!(geo.enrich(&sample)[0].key, "geo.country");
+    }
+
+    #[test]
+    fn an_identical_legacy_sidecar_does_not_stay_on_the_heap() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../app/src-ceri/resources/geo/dbip-country.mmdb");
+        assert!(matches!(Geo::external(&path).unwrap(), Cow::Borrowed(_)));
+        let mut different = BUNDLED_COUNTRY.to_vec();
+        *different.last_mut().unwrap() ^= 1;
+        assert!(!Geo::matches_bundle(&mut different.as_slice()).unwrap());
+    }
+
+    #[test]
+    fn a_bad_override_is_not_silently_replaced_by_the_default() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(Geo::from_path(Some(&path)).reader.is_none());
     }
 }

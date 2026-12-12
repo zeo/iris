@@ -54,13 +54,12 @@ function since(span: Span): number {
 // historical data usage per app, backed by the SQLite rollup store.
 export function Usage() {
   const [span, setSpan] = persisted<Span>("usage.span", "day");
-  const [loadError, setLoadError] = createSignal(false);
 
   // key on the engine's online state too, so history loads once the service
   // connects even if this tab was opened during startup
   const [totals] = createResource(
     () => ({ span: span(), online: engine.online() }),
-    async ({ span: s }): Promise<AppTotal[]> => {
+    async ({ span: s }): Promise<AppTotal[] | null> => {
     const from = since(s);
     const now = Date.now();
     let buckets: UsageBucket[] = [];
@@ -70,10 +69,10 @@ export function Usage() {
         toMs: now,
         granularity: "day",
       });
-      setLoadError(false);
     } catch {
-      setLoadError(true);
-      return [];
+      // Keep errors in the resource so a late failure from an older request
+      // can't replace the current period's empty state.
+      return null;
     }
     const map = new Map<string, AppTotal>();
     for (const b of buckets) {
@@ -157,10 +156,14 @@ export function Usage() {
       </Show>
     );
   };
-  const hostPeak = () => (hosts() ?? []).reduce((m, h) => Math.max(m, h.bytes.sent + h.bytes.recv), 1);
-
-  const list = () => totals() ?? [];
-  const adapterRows = () => (byAdapter() ?? []).filter((a) => a.bytes.sent + a.bytes.recv > 0);
+  // Solid keeps a resource's previous value while refreshing. Never label or
+  // export those rows under the newly selected period or app.
+  const loadError = () => totals() === null;
+  const list = () => (totals.loading ? [] : totals() ?? []);
+  const adapterRows = () =>
+    byAdapter.loading ? [] : (byAdapter() ?? []).filter((a) => a.bytes.sent + a.bytes.recv > 0);
+  const hostRows = () => (hosts.loading ? [] : hosts() ?? []);
+  const hostPeak = () => hostRows().reduce((m, h) => Math.max(m, h.bytes.sent + h.bytes.recv), 1);
   const totalDown = () => list().reduce((n, a) => n + a.recv, 0);
   const totalUp = () => list().reduce((n, a) => n + a.sent, 0);
   const peak = createMemo(() => list().reduce((m, a) => Math.max(m, a.sent + a.recv), 1));
@@ -300,10 +303,10 @@ export function Usage() {
               <Show when={opened() === a.app}>
                 <div class="usage-hosts">
                   <Show
-                    when={(hosts() ?? []).length > 0}
+                    when={hostRows().length > 0}
                     fallback={<span class="usage-hosts-empty">{hosts.loading ? "loading hosts…" : "no per-host history for this period yet"}</span>}
                   >
-                    <For each={(hosts() ?? []).slice(0, HOSTS_SHOWN)}>
+                    <For each={hostRows().slice(0, HOSTS_SHOWN)}>
                       {(h) => (
                         <div class="usage-host">
                           <span class="name" title={h.host}>{h.host}</span>
@@ -316,8 +319,8 @@ export function Usage() {
                         </div>
                       )}
                     </For>
-                    <Show when={(hosts() ?? []).length > HOSTS_SHOWN}>
-                      <span class="usage-hosts-empty">and {(hosts() ?? []).length - HOSTS_SHOWN} more</span>
+                    <Show when={hostRows().length > HOSTS_SHOWN}>
+                      <span class="usage-hosts-empty">and {hostRows().length - HOSTS_SHOWN} more</span>
                     </Show>
                   </Show>
                 </div>

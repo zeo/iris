@@ -1,0 +1,112 @@
+// @vitest-environment jsdom
+import { render } from "solid-js/web";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "../lib/host";
+import { Usage } from "./Usage";
+
+vi.mock("../lib/host", () => ({
+  invoke: vi.fn(async () => undefined),
+  revealItemInDir: vi.fn(),
+}));
+
+const bytes = { sent: 5, recv: 10 };
+const bucket = (app: string) => ({ app, bytes, bucket_start_ms: 0 });
+const root = document.createElement("div");
+let dispose: () => void;
+
+function mount() {
+  document.body.append(root);
+  dispose = render(Usage, root);
+}
+
+afterEach(() => {
+  dispose();
+  root.remove();
+  localStorage.removeItem("usage.span");
+  vi.resetAllMocks();
+});
+
+describe("Usage selection", () => {
+  it("does not display or export the previous period while loading the next", async () => {
+    const week = Promise.withResolvers<unknown[]>();
+    let day = true;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage") return day ? [bucket("/old")] : week.promise;
+      if (command === "get_adapter_usage") {
+        return day ? [{ kind: "wifi", bytes }] : week.promise.then(() => []);
+      }
+    });
+    mount();
+    const exportButton = root.querySelector<HTMLButtonElement>(".actions .btn")!;
+    await vi.waitFor(() => expect(exportButton.disabled).toBe(false));
+    expect(root.textContent).toContain("Wi-Fi");
+
+    day = false;
+    root.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
+    expect(root.textContent).not.toContain("old");
+    expect(root.textContent).not.toContain("Wi-Fi");
+    expect(exportButton.disabled).toBe(true);
+    exportButton.click();
+    expect(invoke).not.toHaveBeenCalledWith("save_download", expect.anything());
+
+    week.resolve([bucket("/new")]);
+    await vi.waitFor(() => expect(exportButton.disabled).toBe(false));
+    exportButton.click();
+    expect(invoke).toHaveBeenCalledWith("save_download", {
+      name: "iris-usage-week.csv",
+      contents: "app,path,sent_bytes,recv_bytes,total_bytes\nnew,/new,5,10,15",
+    });
+  });
+
+  it("reports a failed request for the selected period rather than an empty history", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage") throw new Error("offline");
+      return [];
+    });
+    mount();
+    await vi.waitFor(() => expect(root.textContent).toContain("Couldn't load history"));
+    expect(root.querySelector<HTMLButtonElement>(".actions .btn")!.disabled).toBe(true);
+  });
+
+  it("ignores an error that arrives after switching to an empty period", async () => {
+    const day = Promise.withResolvers<never>();
+    let first = true;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage" && first) {
+        first = false;
+        return day.promise;
+      }
+      return [];
+    });
+    mount();
+    root.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
+    await vi.waitFor(() => expect(root.textContent).toContain("No history yet"));
+
+    day.reject(new Error("delayed failure"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(root.textContent).toContain("No history yet");
+  });
+
+  it("does not reuse the previous app's hosts while expanding another app", async () => {
+    const next = Promise.withResolvers<unknown[]>();
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_usage") return [bucket("/a"), bucket("/b")];
+      if (command === "get_host_usage") {
+        return (args as { path: string }).path === "/a"
+          ? [{ app: "/a", host: "first.test", bytes }]
+          : next.promise;
+      }
+    });
+    mount();
+    const rows = () => root.querySelectorAll<HTMLButtonElement>(".row.usage");
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    rows()[0].click();
+    await vi.waitFor(() => expect(root.textContent).toContain("first.test"));
+
+    rows()[1].click();
+    expect(root.textContent).not.toContain("first.test");
+    expect(root.textContent).toContain("loading hosts");
+    next.resolve([{ app: "/b", host: "second.test", bytes }]);
+    await vi.waitFor(() => expect(root.textContent).toContain("second.test"));
+  });
+});

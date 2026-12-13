@@ -1,10 +1,6 @@
 import { createEffect, onCleanup, onMount } from "solid-js";
-import { canvasFrames, skipQuietFrame } from "../lib/canvas";
+import { canvasFrames, skipQuietFrame, watchCanvasTheme } from "../lib/canvas";
 import type { Sample } from "./BandwidthGraph";
-
-function css(el: HTMLElement, name: string): string {
-  return getComputedStyle(el).getPropertyValue(name).trim();
-}
 
 // the mini instrument in the always-on readout. idles on a faint powered-on
 // marker and plots the recent ring once live.
@@ -32,8 +28,9 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
       const theme = document.documentElement.dataset.theme;
       if (theme === cachedTheme) return;
       cachedTheme = theme;
-      steel = css(canvas, "--steel-dim") || "#9e9e9e";
-      live = css(canvas, "--live") || "#f4f4f4";
+      const style = getComputedStyle(canvas);
+      steel = style.getPropertyValue("--steel-dim").trim() || "#9e9e9e";
+      live = style.getPropertyValue("--live").trim() || "#f4f4f4";
     };
 
     const draw = (samples: Sample[], force = false) => {
@@ -105,6 +102,10 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
     const scheduleResize = canvasFrames(canvas, () => {
       readSize();
       draw(props.data?.() ?? [], true);
+    });
+
+    watchCanvasTheme(() => cachedTheme, () => {
+      if (!waiting) scheduleResize();
     });
 
     // Keep tracking samples even when hidden, but only draw visible updates.

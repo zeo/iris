@@ -42,6 +42,17 @@ export function skipQuietFrame(canvas: HTMLCanvasElement) {
   };
 }
 
+// A historical plot or an offline sparkline may receive no new samples
+// after a manual or system theme change. Use the existing frame queue.
+export function watchCanvasTheme(painted: () => string | undefined, request: () => void) {
+  const root = document.documentElement;
+  const observer = new MutationObserver(() => {
+    if (painted() !== root.dataset.theme) request();
+  });
+  observer.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  onCleanup(() => observer.disconnect());
+}
+
 // Coalesce resize and data events, but don't leave a paint queued in a
 // hidden window. On return, reread the current samples, dimensions and DPR.
 export function canvasFrames(canvas: HTMLCanvasElement, paint: (force: boolean) => void) {

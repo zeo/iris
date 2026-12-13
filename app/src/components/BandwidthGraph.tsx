@@ -1,5 +1,5 @@
 import { createEffect, onMount } from "solid-js";
-import { canvasFrames, skipQuietFrame } from "../lib/canvas";
+import { canvasFrames, skipQuietFrame, watchCanvasTheme } from "../lib/canvas";
 
 // a sample the graph plots: sent/received bytes-per-second at a moment. the ring
 // is filled by the live stream once the engine is running; until then the scope
@@ -7,10 +7,6 @@ import { canvasFrames, skipQuietFrame } from "../lib/canvas";
 export interface Sample {
   sent: number;
   recv: number;
-}
-
-function css(el: HTMLElement, name: string): string {
-  return getComputedStyle(el).getPropertyValue(name).trim();
 }
 
 export function BandwidthGraph(props: {
@@ -24,6 +20,7 @@ export function BandwidthGraph(props: {
   onMount(() => {
     const ctx = canvas.getContext("2d")!;
     const unchanged = skipQuietFrame(canvas);
+    let paintedTheme: string | undefined;
     const request = canvasFrames(canvas, (force) => {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
@@ -33,10 +30,10 @@ export function BandwidthGraph(props: {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
-      const line = css(canvas, "--line") || "#2c2a26";
-      const steel = css(canvas, "--steel") || "#cec9bd";
-      const deep = css(canvas, "--steel-deep") || "#736f65";
-      const faint = css(canvas, "--faint") || "#64615a";
+      paintedTheme = document.documentElement.dataset.theme;
+      const style = getComputedStyle(canvas);
+      const line = style.getPropertyValue("--line").trim() || "#2c2a26";
+      const steel = style.getPropertyValue("--steel").trim() || "#cec9bd";
 
       // engraved grid: horizontal divisions + faint verticals
       ctx.strokeStyle = line;
@@ -62,6 +59,8 @@ export function BandwidthGraph(props: {
       ctx.globalAlpha = 1;
 
       if (samples.length < 2) {
+        const deep = style.getPropertyValue("--steel-deep").trim() || "#736f65";
+        const faint = style.getPropertyValue("--faint").trim() || "#64615a";
         // idle: a soft baseline glow + a fixed scanline, "no signal"
         const baseY = h - 1;
         ctx.strokeStyle = deep;
@@ -125,7 +124,7 @@ export function BandwidthGraph(props: {
       ctx.stroke();
 
       // sent, brighter thin line
-      ctx.strokeStyle = css(canvas, "--live") || "#f2ecdc";
+      ctx.strokeStyle = style.getPropertyValue("--live").trim() || "#f2ecdc";
       ctx.globalAlpha = 0.85;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -134,7 +133,7 @@ export function BandwidthGraph(props: {
       ctx.globalAlpha = 1;
     });
 
-    // repaint only when the ring changes
+    watchCanvasTheme(() => paintedTheme, request);
     createEffect(() => {
       props.data?.();
       request();

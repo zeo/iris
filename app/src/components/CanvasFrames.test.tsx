@@ -198,3 +198,58 @@ it("repaints quiet canvases on theme, scale, bitmap reset, visibility and contex
   restore();
   expect(ui.frames.size).toBe(0);
 });
+
+it("recolors static samples on a resolved theme change without waking hidden canvases", async () => {
+  const ui = fixture(100);
+  const theme = document.documentElement.dataset;
+  const previous = theme.theme;
+  theme.theme = "dark";
+  const samples = [{ sent: 1, recv: 0 }, { sent: 0, recv: 2 }];
+  const host = document.createElement("div");
+  const dispose = render(() => <><BandwidthGraph data={() => samples} /><Sparkline data={() => samples} /></>, host);
+  try {
+    ui.flush();
+    ui.draw.mockClear();
+    theme.theme = "light";
+    await Promise.resolve();
+    expect(ui.frames.size).toBe(2);
+    window.dispatchEvent(new Event("resize"));
+    expect(ui.frames.size).toBe(2);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(2);
+
+    theme.theme = "dark";
+    theme.theme = "light";
+    await Promise.resolve();
+    expect(ui.frames.size).toBe(0);
+    ui.show(false);
+    theme.theme = "dark";
+    await Promise.resolve();
+    expect(ui.frames.size).toBe(0);
+    ui.show(true);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(4);
+  } finally {
+    dispose();
+    if (previous === undefined) delete theme.theme;
+    else theme.theme = previous;
+  }
+  await Promise.resolve();
+  expect(ui.frames.size).toBe(0);
+});
+
+it("reads one style declaration for a graph paint, including the idle marker", () => {
+  const ui = fixture(100);
+  const style = vi.spyOn(window, "getComputedStyle");
+  const [data, setData] = createSignal<Sample[]>([]);
+  const dispose = render(() => <BandwidthGraph data={data} />, document.createElement("div"));
+  try {
+    ui.flush();
+    expect(style).toHaveBeenCalledTimes(1);
+    setData([{ sent: 1, recv: 2 }, { sent: 3, recv: 4 }]);
+    ui.flush();
+    expect(style).toHaveBeenCalledTimes(2);
+  } finally {
+    dispose();
+  }
+});

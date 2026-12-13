@@ -235,6 +235,42 @@ mod tests {
     use iris_core::{AppId, Direction, Endpoint, Protocol};
     use std::net::IpAddr;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_flow_fallback_needs_an_online_app_without_a_socket() {
+        let flow = |port, direction| crate::platform::RecentFlow {
+            path: "/usr/bin/example".to_owned(),
+            remote: Endpoint {
+                addr: "192.0.2.1".parse().unwrap(),
+                port,
+                protocol: Protocol::Tcp,
+            },
+            direction,
+        };
+        let latest = flow(443, Direction::Outbound);
+        let flows = || vec![flow(80, Direction::Inbound), latest.clone()];
+        let mut apps = [AppSample {
+            app: AppId::from_path(&latest.path),
+            name: None,
+            online: false,
+            connections: 0,
+            rate_sent: 0,
+            rate_recv: 0,
+            total: Default::default(),
+            hosts: Vec::new(),
+            processes: Vec::new(),
+        }];
+        assert!(closed_endpoints(flows(), &apps, true).is_empty());
+        apps[0].online = true;
+        assert!(closed_endpoints(flows(), &apps, false).is_empty());
+        let index = closed_endpoints(flows(), &apps, true);
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[&latest.path], (latest.remote.clone(), latest.direction));
+
+        apps[0].connections = 1;
+        assert!(closed_endpoints(flows(), &apps, true).is_empty());
+    }
+
     #[test]
     fn pending_connection_publishes_without_waiting_for_a_telemetry_tick() {
         let engine = Engine::new();
@@ -601,6 +637,24 @@ fn enrich_one(
     });
 }
 
+/// Closed flows are only a fallback for new online apps with no live socket.
+/// Drain every tick, but skip indexing when no alert could use the result.
+#[cfg(target_os = "linux")]
+fn closed_endpoints(
+    flows: Vec<crate::platform::RecentFlow>,
+    apps: &[AppSample],
+    alerting: bool,
+) -> HashMap<String, (iris_core::Endpoint, iris_core::Direction)> {
+    if flows.is_empty() || !alerting || !apps.iter().any(|app| app.online && app.connections == 0) {
+        return HashMap::new();
+    }
+    // Move the path into the key. As before, the last flow for a path wins.
+    flows
+        .into_iter()
+        .map(|flow| (flow.path, (flow.remote, flow.direction)))
+        .collect()
+}
+
 /// run the per-second sampler until it unwinds. [`respawn`] restarts this
 /// whole function after a panic so one bad tick never ends
 /// monitoring.
@@ -643,15 +697,9 @@ fn sample_forever(
         let now = now_ms();
         let mut tick = tracker.tick(now);
         #[cfg(target_os = "linux")]
-        let recent_flows: HashMap<String, crate::platform::RecentFlow> = byte_monitor
+        let recent_flows = byte_monitor
             .as_ref()
-            .map(|monitor| {
-                monitor
-                    .take_recent_flows()
-                    .into_iter()
-                    .map(|flow| (flow.path.clone(), flow))
-                    .collect()
-            })
+            .map(|monitor| closed_endpoints(monitor.take_recent_flows(), &tick.apps, baseline_done))
             .unwrap_or_default();
 
         // record usage + first-seen alerts under one store lock. recover a
@@ -674,7 +722,7 @@ fn sample_forever(
             store.record_host_usage(tick.at_ms, &host_usage);
             baseline_done = true;
             for app in &tick.apps {
-                if app.online && fresh_apps.contains(&app.app) && alerting {
+                if alerting && app.online && fresh_apps.contains(&app.app) {
                     let connection = app
                         .processes
                         .iter()
@@ -688,7 +736,7 @@ fn sample_forever(
                             remote: connection.map(|conn| conn.remote.clone()).or({
                                 #[cfg(target_os = "linux")]
                                 {
-                                    closed.map(|flow| flow.remote.clone())
+                                    closed.map(|(remote, _)| remote.clone())
                                 }
                                 #[cfg(not(target_os = "linux"))]
                                 {
@@ -698,7 +746,7 @@ fn sample_forever(
                             direction: connection.map(|conn| conn.direction).or({
                                 #[cfg(target_os = "linux")]
                                 {
-                                    closed.map(|flow| flow.direction)
+                                    closed.map(|(_, direction)| *direction)
                                 }
                                 #[cfg(not(target_os = "linux"))]
                                 {

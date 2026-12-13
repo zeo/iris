@@ -58,7 +58,8 @@ export async function listBlocked(limit: number): Promise<BlockedConnection[]> {
 const [alerts, setAlerts] = createSignal<Alert[]>([]);
 export { alerts };
 
-export const unackedCount = () => alerts().filter((a) => !a.acknowledged).length;
+export const unackedCount = () =>
+  alerts().reduce((count, a) => a.acknowledged ? count : count + 1, 0);
 
 export const needsDecision = (alert: Alert): boolean =>
   !alert.acknowledged &&

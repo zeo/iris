@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { render } from "solid-js/web";
 import { expect, it, vi } from "vitest";
-import { refreshAlerts, type Alert, type BlockedConnection } from "../lib/alerts";
+import { refreshAlerts, unackedCount, type Alert, type BlockedConnection } from "../lib/alerts";
 import { invoke } from "../lib/host";
 import { Alerts } from "./Alerts";
 
@@ -160,6 +160,7 @@ it("keeps unchanged notices on refresh without reusing decision prompts or unper
   const rows = () => host.querySelectorAll(".row.alert");
   try {
     await refreshAlerts();
+    expect(unackedCount()).toBe(4); // includes the pending prompt and unsaved notice
     const [a, b, prompt, read, temp] = Array.from(rows());
     await refreshAlerts();
     expect(rows()[0]).toBe(a);
@@ -171,6 +172,7 @@ it("keeps unchanged notices on refresh without reusing decision prompts or unper
 
     log = [{ ...flag, id: 9 }, ...log];
     await refreshAlerts();
+    expect(unackedCount()).toBe(5);
     expect(rows()[1]).toBe(a);
     expect(rows()[2]).toBe(b);
     log = [
@@ -180,6 +182,7 @@ it("keeps unchanged notices on refresh without reusing decision prompts or unper
       { ...pending, acknowledged: true },
     ];
     await refreshAlerts();
+    expect(unackedCount()).toBe(2);
     expect(rows()).toHaveLength(4);
     expect(rows()[0].textContent).toContain("new message");
     expect(rows()[0].textContent).toContain("Data quota");

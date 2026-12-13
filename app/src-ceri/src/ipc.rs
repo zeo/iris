@@ -12,7 +12,7 @@ use iris_core::{
 use iris_ipc::message::{ClientMessage, PluginInfo, Reply, ServerMessage, PROTOCOL_VERSION};
 use iris_ipc::transport;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -386,6 +386,29 @@ pub async fn get_usage(
         Reply::Error(e) => Err(e),
         _ => Err("unexpected reply".into()),
     }
+}
+
+/// The graph needs only [sent, received] for each occupied bucket, oldest
+/// first. Keep app paths and per-app rows out of its webview response.
+fn graph_buckets(rows: Vec<UsageBucket>) -> Vec<[f64; 2]> {
+    let mut buckets = BTreeMap::<u64, [f64; 2]>::new();
+    for row in rows {
+        // Match the old JS Map's Number keys and per-row addition, even
+        // above the safe integer range. The second cast gives an Ord key.
+        let key = row.bucket_start_ms as f64 as u64;
+        let [sent, recv] = buckets.entry(key).or_default();
+        *sent += row.bytes.sent as f64;
+        *recv += row.bytes.recv as f64;
+    }
+    buckets.into_values().collect()
+}
+
+pub async fn get_graph_usage(
+    from_ms: f64,
+    to_ms: f64,
+    granularity: String,
+) -> Result<Vec<[f64; 2]>, String> {
+    get_usage(from_ms, to_ms, granularity).await.map(graph_buckets)
 }
 
 /// one row of the per-adapter breakdown handed to the webview
@@ -799,8 +822,29 @@ fn set_status(app: &AppHandle, online: bool, version: Option<String>, mismatch: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_and_compact, clear_last_tick, take_last_tick};
+    use super::{cache_and_compact, clear_last_tick, graph_buckets, take_last_tick};
     use iris_core::{AppId, AppSample, ByteCounts, FirewallMode, ProcSample, StatsTick};
+
+    #[test]
+    fn graph_sums_only_occupied_buckets_in_time_order_with_js_precision() {
+        let row = |app: &str, bucket_start_ms, sent, recv| iris_core::UsageBucket {
+            app: AppId(app.into()),
+            bucket_start_ms,
+            bytes: ByteCounts { sent, recv },
+        };
+        let large = 1u64 << 53;
+        assert!(graph_buckets(Vec::new()).is_empty());
+        let points = graph_buckets(vec![
+            row("a", 180_000, 17, 7),
+            row("a", 0, large, 0),
+            row("b", 0, 1, 0),
+            row("b", 180_000, 2, 11),
+            row("c", 0, 1, 3),
+            row("a", large, 0, u64::MAX),
+            row("b", large + 1, 9, u64::MAX),
+        ]);
+        assert_eq!(points, [[large as f64, 3.0], [19.0, 18.0], [9.0, 2.0 * u64::MAX as f64]]);
+    }
 
     #[test]
     fn cached_tick_keeps_processes_without_copying_them_into_the_summary() {

@@ -104,6 +104,7 @@ const MAIN_COMMANDS: &[&str] = &[
     "ack_alert",
     "decide_alert",
     "get_usage",
+    "get_graph_usage",
     "get_adapter_usage",
     "kill_connection",
     "get_enrichment",
@@ -336,6 +337,13 @@ fn commands(app: ceri::App) -> ceri::App {
         .blocking_json_command(
             "get_usage",
             ceri::command!(|from_ms: f64, to_ms: f64, granularity: String| wait(ipc::get_usage(from_ms,
+                to_ms,
+                granularity
+            ))),
+        )
+        .blocking_json_command(
+            "get_graph_usage",
+            ceri::command!(|from_ms: f64, to_ms: f64, granularity: String| wait(ipc::get_graph_usage(from_ms,
                 to_ms,
                 granularity
             ))),

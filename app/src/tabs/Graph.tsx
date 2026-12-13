@@ -8,11 +8,8 @@ import { fileName } from "../lib/path";
 
 const RANGES = ["5m", "1h", "24h", "7d"] as const;
 
-interface UsageBucket {
-  app: string;
-  bucket_start_ms: number;
-  bytes: { sent: number; recv: number };
-}
+// One pair of byte totals per occupied time bucket, oldest first.
+type GraphBucket = [sent: number, recv: number];
 
 // history windows past the live 5m ring come from the usage rollups: pick the
 // bucket granularity, then turn each bucket's byte total back into an average
@@ -35,26 +32,19 @@ export function Graph() {
       const cfg = HISTORY[r];
       if (!cfg) return []; // 5m uses the live ring, not history
       const now = Date.now();
-      let buckets: UsageBucket[] = [];
       try {
-        buckets = await invoke<UsageBucket[]>("get_usage", {
+        const buckets = await invoke<GraphBucket[]>("get_graph_usage", {
           fromMs: now - cfg.ms,
           toMs: now,
           granularity: cfg.granularity,
         });
+        return buckets.map(([sent, recv]) => ({
+          sent: sent / cfg.widthSec,
+          recv: recv / cfg.widthSec,
+        }));
       } catch {
         return [];
       }
-      const byBucket = new Map<number, { sent: number; recv: number }>();
-      for (const b of buckets) {
-        const e = byBucket.get(b.bucket_start_ms) ?? { sent: 0, recv: 0 };
-        e.sent += b.bytes.sent;
-        e.recv += b.bytes.recv;
-        byBucket.set(b.bucket_start_ms, e);
-      }
-      return [...byBucket.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([, v]) => ({ sent: v.sent / cfg.widthSec, recv: v.recv / cfg.widthSec }));
     },
   );
 

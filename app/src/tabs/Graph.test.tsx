@@ -8,14 +8,22 @@ const mock = vi.hoisted(() => ({
   tick: undefined as undefined | ((event: { payload: unknown }) => void),
   slow: Promise.withResolvers<string>(),
   icons: [] as string[],
+  history: vi.fn(),
 }));
 
-vi.mock("../components/BandwidthGraph", () => ({ BandwidthGraph: () => null }));
+let series: () => unknown;
+vi.mock("../components/BandwidthGraph", () => ({
+  BandwidthGraph(props: { data: () => unknown }) {
+    series = props.data;
+    return null;
+  },
+}));
 vi.mock("../lib/host", () => ({
   listen(name: string, handler: typeof mock.tick) {
     if (name === "engine-tick") mock.tick = handler;
   },
   invoke(name: string, args?: { path: string }) {
+    if (name === "get_graph_usage") return mock.history(args);
     if (name === "engine_status") return Promise.resolve({ online: false, version: null, mismatch: false });
     if (name === "app_icon" && args) {
       mock.icons.push(args.path);
@@ -69,5 +77,42 @@ it("keeps live Graph slots while updating ranks, adapter labels, rates and icons
     expect(host.textContent).toContain("no traffic right now");
   } finally {
     dispose();
+  }
+});
+
+it("uses compact history totals and scales each direction by the bucket width", async () => {
+  const now = 1_800_000_012_345;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  mock.history.mockResolvedValue([[13, 71], [0, 0], [91, 7]]);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Graph, host);
+  try {
+    const buttons = host.querySelectorAll<HTMLButtonElement>(".seg button");
+    expect(mock.history).not.toHaveBeenCalled();
+    for (const [index, unit, span, width] of [
+      [1, "minute", 3_600_000, 60],
+      [2, "hour", 86_400_000, 3_600],
+      [3, "day", 604_800_000, 86_400],
+    ] as const) {
+      buttons[index].click();
+      expect(mock.history).toHaveBeenLastCalledWith({
+        fromMs: now - span, toMs: now, granularity: unit,
+      });
+      await vi.waitFor(() => expect(series()).toEqual([
+        { sent: 13 / width, recv: 71 / width },
+        { sent: 0, recv: 0 },
+        { sent: 91 / width, recv: 7 / width },
+      ]));
+    }
+    mock.history.mockRejectedValueOnce(new Error("offline"));
+    buttons[1].click();
+    await vi.waitFor(() => expect(series()).toEqual([]));
+    buttons[0].click();
+    expect(mock.history).toHaveBeenCalledTimes(4);
+  } finally {
+    dispose();
+    host.remove();
+    vi.restoreAllMocks();
   }
 });

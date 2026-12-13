@@ -1,4 +1,5 @@
 import { createSignal, For, Index, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { visibleClock } from "../lib/visibleClock";
 import { Icon } from "./Icon";
 import { Sparkline } from "./Sparkline";
 import { engine } from "../lib/engine";
@@ -70,16 +71,24 @@ export function PanelView(props: { id: string; name: string }) {
   // after repeated failures, back off to a slow retry so recovery (the user
   // toggling the plugin, or the engine restarting it) still shows up.
   let failures = 0;
+  let issued = 0;
+  let settled = 0;
 
   const load = async () => {
     if (!engine.online()) return;
+    // The host timeout is also five seconds. An older response still counts
+    // until a newer one settles; otherwise overlapping timeouts never back off.
+    const request = ++issued;
     try {
       const fresh = await fetchPanel(props.id);
+      if (request < settled) return;
+      settled = request;
       setPanel((prev) => reuseWidgets(prev, fresh));
       setErr("");
       failures = 0;
     } catch (e) {
-      if (!engine.online()) return;
+      if (request < settled || !engine.online()) return;
+      settled = request;
       failures += 1;
       if (failures >= 3) {
         setErr(`${props.name} is not responding. It may have crashed or been quarantined.`);
@@ -90,19 +99,22 @@ export function PanelView(props: { id: string; name: string }) {
   };
 
   onMount(() => {
-    load();
-    const timer = setInterval(() => {
-      // after three straight failures only retry every minute instead of every
-      // five seconds, so a dead plugin does not generate error traffic forever
-      if (failures < 3) {
-        void load();
-      } else if ((failures - 2) % 12 === 0) {
-        void load();
-      } else {
-        failures += 1;
-      }
-    }, PANEL_REFRESH_MS);
-    onCleanup(() => clearInterval(timer));
+    void load();
+    visibleClock(PANEL_REFRESH_MS, load, {
+      // After three failures retry once per minute. Advance up to eleven
+      // skipped five-second slots, never issuing a burst of catch-up reads.
+      ready(elapsed) {
+        if (failures < 3) return true;
+        while ((failures - 2) % 12 !== 0) {
+          failures++;
+          if (--elapsed === 0) return false;
+        }
+        return true;
+      },
+    });
+    onCleanup(() => {
+      settled = issued + 1;
+    });
   });
 
   // consecutive stats sit side by side as tiles, like the built-in summaries

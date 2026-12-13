@@ -1,4 +1,5 @@
-import { createMemo, createResource, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, Index, onMount, Show } from "solid-js";
+import { visibleClock } from "../lib/visibleClock";
 import { Icon } from "../components/Icon";
 import { AppIcon } from "../components/AppIcon";
 import {
@@ -43,28 +44,7 @@ export function Alerts() {
   onMount(() => {
     initAlerts();
     refreshAlerts();
-    // Only the visible list needs a relative-time clock or blocked-log poll.
-    // Preserve a short hide's deadline; catch up once after a long absence.
-    const period = 30_000;
-    let last = now();
-    let timer: number | undefined;
-    const schedule = () => {
-      window.clearTimeout(timer);
-      timer = undefined;
-      if (document.hidden) return;
-      const at = Date.now();
-      if (at < last || at - last >= period) {
-        last = at;
-        setNow(at);
-      }
-      timer = window.setTimeout(schedule, last + period - at);
-    };
-    document.addEventListener("visibilitychange", schedule);
-    schedule();
-    onCleanup(() => {
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", schedule);
-    });
+    visibleClock(30_000, setNow, { since: now() });
   });
 
   // the store can hold hundreds of alerts; render a bounded window so we don't

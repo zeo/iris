@@ -9,7 +9,7 @@ vi.mock("../lib/engine", () => ({ engine: { online: () => true } }));
 vi.mock("./Sparkline", () => ({ Sparkline: () => document.createElement("canvas") }));
 
 it("keeps unchanged table scroll on stat updates and replaces changed content", async () => {
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const panel: Panel = {
     title: "Test",
     widgets: [
@@ -57,7 +57,7 @@ it("keeps unchanged table scroll on stat updates and replaces changed content", 
 });
 
 it("detects isolated widget edits even when every list length stays the same", async () => {
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const panel: Panel = {
     title: "Test",
     widgets: [
@@ -91,6 +91,106 @@ it("detects isolated widget edits even when every list length stays the same", a
     expect(root.querySelector("h2")?.textContent).toBe("Renamed");
   } finally {
     dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("coalesces overdue panel reads without letting stale results overwrite the visible panel", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  let hidden = true;
+  const visibility = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  const show = (visible: boolean) => {
+    hidden = !visible;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  const old = Promise.withResolvers<Panel>();
+  const staleError = Promise.withResolvers<Panel>();
+  let reads = 0;
+  vi.mocked(fetchPanel).mockImplementation(async () => {
+    reads++;
+    if (reads === 2) return old.promise;
+    if (reads === 4) return staleError.promise;
+    return { title: "Panel " + reads, widgets: [] };
+  });
+  const root = document.createElement("div");
+  const dispose = render(() => PanelView({ id: "fixture", name: "Example" }), root);
+  const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  try {
+    await advance(2_000);
+    expect(root.textContent).toContain("Panel 1");
+    show(true);
+    await advance(2_999);
+    expect(reads).toBe(1);
+    await advance(1);
+    expect(reads).toBe(2);
+
+    show(false);
+    await advance(3_600_000);
+    expect(reads).toBe(2);
+    show(true);
+    show(true);
+    await advance(0);
+    expect(reads).toBe(3);
+    old.resolve({ title: "Old", widgets: [] });
+    await advance(0);
+    expect(root.textContent).toContain("Panel 3");
+
+    await advance(10_000);
+    staleError.reject(new Error("late"));
+    await advance(0);
+    expect(root.textContent).toContain("Panel 5");
+    expect(root.querySelector(".tool-err")).toBeNull();
+  } finally {
+    old.resolve({ title: "Old", widgets: [] });
+    staleError.resolve({ title: "Old", widgets: [] });
+    dispose();
+    show(false);
+    show(true);
+    await advance(60_000);
+    visibility.mockRestore();
+    vi.useRealTimers();
+  }
+  expect(reads).toBe(5);
+});
+
+it("counts overlapping timeouts and preserves the one-minute retry through a hide", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  let hidden = false;
+  const visibility = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  const first = Promise.withResolvers<Panel>();
+  let reads = 0;
+  vi.mocked(fetchPanel).mockImplementation(async () => {
+    reads++;
+    if (reads === 1) return first.promise;
+    if (reads === 2) return new Promise((_, reject) => setTimeout(() => reject(new Error("second")), 100));
+    if (reads === 3) throw new Error("third");
+    return { title: "Recovered", widgets: [] };
+  });
+  const root = document.createElement("div");
+  const dispose = render(() => PanelView({ id: "fixture", name: "Example" }), root);
+  const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  try {
+    await advance(5_001);
+    first.reject(new Error("first"));
+    await advance(4_999);
+    expect(root.textContent).toContain("not responding");
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance(59_999);
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance(0);
+    expect(reads).toBe(3);
+    await advance(1);
+    expect(reads).toBe(4);
+    expect(root.textContent).toContain("Recovered");
+    expect(root.querySelector(".tool-err")).toBeNull();
+    await advance(5_000);
+    expect(reads).toBe(5);
+  } finally {
+    first.resolve({ title: "Old", widgets: [] });
+    dispose();
+    visibility.mockRestore();
     vi.useRealTimers();
   }
 });

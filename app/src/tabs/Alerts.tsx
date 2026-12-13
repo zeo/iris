@@ -1,4 +1,4 @@
-import { createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import { Icon } from "../components/Icon";
 import { AppIcon } from "../components/AppIcon";
 import {
@@ -126,19 +126,21 @@ export function Alerts() {
     </div>
   );
 
-  const blockedRow = (b: BlockedConnection) => (
+  // These read-only slots have no per-connection controls. A poll returns
+  // fresh objects, so bind every field to the current occupant of each slot.
+  const blockedRow = (b: () => BlockedConnection) => (
     <div class="row alert">
       <span class="unread-dot" />
       <span class="alert-badge block">
         <Icon name="block" size={13} />
       </span>
-      <AppIcon path={b.app} />
+      <AppIcon path={b().app} />
       <div class="alert-body">
-        <b>{fileName(b.app)}</b> {blockedSummary(b)}
+        <b>{fileName(b().app)}</b> {blockedSummary(b())}
       </div>
       <div class="alert-when">
         <span class="alert-cat">Blocked connection</span>
-        <span class="alert-time">{ago(b.last_ms, now())}</span>
+        <span class="alert-time">{ago(b().last_ms, now())}</span>
       </div>
     </div>
   );
@@ -159,7 +161,7 @@ export function Alerts() {
       }
     >
       <div class="rows">
-        <For each={blocked()}>{blockedRow}</For>
+        <Index each={blocked()}>{blockedRow}</Index>
       </div>
     </Show>
   );

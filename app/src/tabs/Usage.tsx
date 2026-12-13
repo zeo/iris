@@ -23,11 +23,12 @@ interface AppTotal {
   sent: number;
   recv: number;
 }
-interface HostUsage {
-  app: string;
-  host: string;
-  bytes: { sent: number; recv: number };
+interface HostSummary {
+  rows: { host: string; bytes: { sent: number; recv: number } }[];
+  hidden: number;
+  peak: number;
 }
+const NO_HOSTS: HostSummary = { rows: [], hidden: 0, peak: 1 };
 interface AdapterUsageRow {
   kind: AdapterKind;
   bytes: { sent: number; recv: number };
@@ -88,15 +89,14 @@ export function Usage() {
       const path = opened();
       return path ? { path, span: span(), online: engine.online() } : undefined;
     },
-    async ({ path, span: s }): Promise<HostUsage[]> => {
+    async ({ path, span: s }): Promise<HostSummary> => {
       try {
-        return await invoke<HostUsage[]>("get_host_usage", { path, fromMs: since(s), toMs: Date.now() });
+        return await invoke<HostSummary>("get_host_summary", { path, fromMs: since(s), toMs: Date.now() });
       } catch {
-        return [];
+        return NO_HOSTS;
       }
     },
   );
-  const HOSTS_SHOWN = 12;
   createEffect(() => {
     if (engine.online()) void refreshRules();
   });
@@ -146,8 +146,7 @@ export function Usage() {
   const list = () => (totals.loading ? [] : totals() ?? []);
   const adapterRows = () =>
     byAdapter.loading ? [] : (byAdapter() ?? []).filter((a) => a.bytes.sent + a.bytes.recv > 0);
-  const hostRows = () => (hosts.loading ? [] : hosts() ?? []);
-  const hostPeak = () => hostRows().reduce((m, h) => Math.max(m, h.bytes.sent + h.bytes.recv), 1);
+  const hostSummary = () => (hosts.loading ? NO_HOSTS : hosts() ?? NO_HOSTS);
   const totalDown = () => list().reduce((n, a) => n + a.recv, 0);
   const totalUp = () => list().reduce((n, a) => n + a.sent, 0);
   const peak = createMemo(() => list().reduce((m, a) => Math.max(m, a.sent + a.recv), 1));
@@ -287,14 +286,14 @@ export function Usage() {
               <Show when={opened() === a.app}>
                 <div class="usage-hosts">
                   <Show
-                    when={hostRows().length > 0}
+                    when={hostSummary().rows.length > 0}
                     fallback={<span class="usage-hosts-empty">{hosts.loading ? "loading hosts…" : "no per-host history for this period yet"}</span>}
                   >
-                    <For each={hostRows().slice(0, HOSTS_SHOWN)}>
+                    <For each={hostSummary().rows}>
                       {(h) => (
                         <div class="usage-host">
                           <span class="name" title={h.host}>{h.host}</span>
-                          <div class="meter"><span style={{ width: `${((h.bytes.sent + h.bytes.recv) / hostPeak()) * 100}%` }} /></div>
+                          <div class="meter"><span style={{ width: `${((h.bytes.sent + h.bytes.recv) / hostSummary().peak) * 100}%` }} /></div>
                           <span class="usage-nums">
                             <span class="dn">↓ {bytes(h.bytes.recv)}</span>
                             <span class="up">↑ {bytes(h.bytes.sent)}</span>
@@ -303,8 +302,8 @@ export function Usage() {
                         </div>
                       )}
                     </For>
-                    <Show when={hostRows().length > HOSTS_SHOWN}>
-                      <span class="usage-hosts-empty">and {hostRows().length - HOSTS_SHOWN} more</span>
+                    <Show when={hostSummary().hidden > 0}>
+                      <span class="usage-hosts-empty">and {hostSummary().hidden} more</span>
                     </Show>
                   </Show>
                 </div>

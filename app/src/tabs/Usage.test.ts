@@ -111,13 +111,33 @@ describe("Usage selection", () => {
     expect(root.textContent).toContain("No history yet");
   });
 
+  it("uses the full history peak and hidden count for the visible hosts", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return [total("/a")];
+      if (command === "get_host_summary") return {
+        rows: Array.from({ length: 12 }, (_, i) => ({ host: "host-" + i + ".test", bytes })),
+        hidden: 488,
+        peak: 60,
+      };
+      return [];
+    });
+    mount();
+    await vi.waitFor(() => expect(root.querySelector(".row.usage")).not.toBeNull());
+    root.querySelector<HTMLButtonElement>(".row.usage")!.click();
+    await vi.waitFor(() => expect(root.querySelectorAll(".usage-host")).toHaveLength(12));
+    expect(root.textContent).toContain("and 488 more");
+    expect(root.querySelector(".usage-host .name")?.textContent).toBe("host-0.test");
+    expect(root.querySelector<HTMLElement>(".usage-host .meter span")?.style.width).toBe("25%");
+    expect(invoke).toHaveBeenCalledWith("get_host_summary", expect.objectContaining({ path: "/a" }));
+  });
+
   it("does not reuse the previous app's hosts while expanding another app", async () => {
-    const next = Promise.withResolvers<unknown[]>();
+    const next = Promise.withResolvers<unknown>();
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "get_usage_totals") return [total("/a"), total("/b")];
-      if (command === "get_host_usage") {
+      if (command === "get_host_summary") {
         return (args as { path: string }).path === "/a"
-          ? [{ app: "/a", host: "first.test", bytes }]
+          ? { rows: [{ host: "first.test", bytes }], hidden: 1, peak: 15 }
           : next.promise;
       }
     });
@@ -130,7 +150,8 @@ describe("Usage selection", () => {
     rows()[1].click();
     expect(root.textContent).not.toContain("first.test");
     expect(root.textContent).toContain("loading hosts");
-    next.resolve([{ app: "/b", host: "second.test", bytes }]);
+    expect(root.textContent).not.toContain("and 1 more");
+    next.resolve({ rows: [{ host: "second.test", bytes }], hidden: 0, peak: 15 });
     await vi.waitFor(() => expect(root.textContent).toContain("second.test"));
   });
 });

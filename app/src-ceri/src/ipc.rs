@@ -284,6 +284,41 @@ pub async fn get_host_usage(
     }
 }
 
+/// The Usage drill-down only shows the first twelve hosts of one app.
+#[derive(Serialize)]
+pub struct HostSummary {
+    rows: Vec<HostRow>,
+    hidden: usize,
+    peak: f64,
+}
+
+#[derive(Serialize)]
+struct HostRow {
+    host: String,
+    bytes: ByteCounts,
+}
+
+fn host_summary(rows: Vec<iris_core::HostUsage>) -> HostSummary {
+    const SHOWN: usize = 12;
+    // Meter scale includes the hidden rows. Round each count like JS Number
+    // before adding, even for values beyond the exact integer range.
+    let peak = rows
+        .iter()
+        .map(|r| r.bytes.sent as f64 + r.bytes.recv as f64)
+        .fold(1.0, f64::max);
+    let hidden = rows.len().saturating_sub(SHOWN);
+    // Collecting in place can keep the full input allocation for twelve rows.
+    let mut visible = Vec::with_capacity(rows.len().min(SHOWN));
+    for r in rows.into_iter().take(SHOWN) {
+        visible.push(HostRow { host: r.host, bytes: r.bytes });
+    }
+    HostSummary { rows: visible, hidden, peak }
+}
+
+pub async fn get_host_summary(path: String, from_ms: u64, to_ms: u64) -> Result<HostSummary, String> {
+    get_host_usage(Some(path), from_ms, to_ms).await.map(host_summary)
+}
+
 pub async fn host_addresses(host: String) -> Result<Vec<String>, String> {
     match dispatch(EngineCmd::HostAddresses(host)).await? {
         Reply::HostAddresses(addresses) => Ok(addresses.iter().map(ToString::to_string).collect()),
@@ -866,7 +901,7 @@ fn set_status(app: &AppHandle, online: bool, version: Option<String>, mismatch: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_and_compact, clear_last_tick, graph_buckets, take_last_tick, usage_totals};
+    use super::{cache_and_compact, clear_last_tick, graph_buckets, host_summary, take_last_tick, usage_totals};
     use iris_core::{AppId, AppSample, ByteCounts, FirewallMode, ProcSample, StatsTick};
 
     #[test]
@@ -888,6 +923,31 @@ mod tests {
             row("b", large + 1, 9, u64::MAX),
         ]);
         assert_eq!(points, [[large as f64, 3.0], [19.0, 18.0], [9.0, 2.0 * u64::MAX as f64]]);
+    }
+
+    #[test]
+    fn host_summary_keeps_service_order_but_scales_by_all_rows() {
+        let row = |index: usize, sent, recv| iris_core::HostUsage {
+            app: AppId("c:/app.exe".into()),
+            host: format!("host-{index}.test"),
+            bytes: ByteCounts { sent, recv },
+        };
+        let empty = host_summary(Vec::new());
+        assert!(empty.rows.is_empty());
+        assert_eq!((empty.hidden, empty.peak), (0, 1.0));
+
+        let mut rows: Vec<_> = (0..12).rev().map(|i| row(i, 2, 4)).collect();
+        let exact = host_summary(rows.clone());
+        assert_eq!((exact.hidden, exact.peak), (0, 6.0));
+        let large = 1u64 << 53;
+        rows.push(row(12, large + 1, 1));
+        let summary = host_summary(rows);
+        assert_eq!((summary.hidden, summary.peak), (1, large as f64));
+        assert_eq!(summary.rows.len(), 12);
+        for (i, visible) in summary.rows.iter().enumerate() {
+            assert_eq!(visible.host, format!("host-{}.test", 11 - i));
+            assert_eq!(visible.bytes, ByteCounts { sent: 2, recv: 4 });
+        }
     }
 
     #[test]

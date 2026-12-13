@@ -84,6 +84,7 @@ const MAIN_COMMANDS: &[&str] = &[
     "list_blocked",
     "firewall_mode",
     "get_host_usage",
+    "get_host_summary",
     "host_addresses",
     "get_profiles",
     "list_caps",
@@ -275,6 +276,13 @@ fn commands(app: ceri::App) -> ceri::App {
         .blocking_json_command(
             "get_host_usage",
             ceri::command!(|path: Option<String>, from_ms: u64, to_ms: u64| wait(ipc::get_host_usage(path,
+                from_ms,
+                to_ms
+            ))),
+        )
+        .blocking_json_command(
+            "get_host_summary",
+            ceri::command!(|path: String, from_ms: u64, to_ms: u64| wait(ipc::get_host_summary(path,
                 from_ms,
                 to_ms
             ))),

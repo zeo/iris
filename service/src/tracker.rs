@@ -148,11 +148,19 @@ impl Tracker {
         let names: HashMap<std::net::IpAddr, &str> = if remotes.is_empty() {
             HashMap::new()
         } else {
-            conns_by_pid
+            let labels = conns_by_pid
                 .values()
                 .flat_map(|(_, conns)| conns)
-                .filter_map(|conn| Some((conn.remote.addr, conn.host.as_deref()?)))
-                .collect()
+                .filter_map(|conn| Some((conn.remote.addr, conn.host.as_deref()?)));
+            // Avoid indexing all idle sockets for a handful of active rows.
+            // Filter in place so the last named socket for each IP still wins.
+            if remotes.len() <= 4 {
+                labels
+                    .filter(|(addr, _)| remotes.iter().any(|r| r.remote == *addr))
+                    .collect()
+            } else {
+                labels.collect()
+            }
         };
         // a local port belongs to one socket, so with the remote it names one
         // connection
@@ -185,10 +193,12 @@ impl Tracker {
                 .remove(&ps.pid)
                 .map(|(_, conns)| conns)
                 .unwrap_or_default();
-            for conn in &mut conns {
-                if let Some(rate) = conn_rates.get(&(conn.remote.addr, conn.local_port)) {
-                    conn.rate_sent = rate.sent;
-                    conn.rate_recv = rate.recv;
+            if !conn_rates.is_empty() {
+                for conn in &mut conns {
+                    if let Some(rate) = conn_rates.get(&(conn.remote.addr, conn.local_port)) {
+                        conn.rate_sent = rate.sent;
+                        conn.rate_recv = rate.recv;
+                    }
                 }
             }
             let active = !conns.is_empty() || ps.rate_sent > 0 || ps.rate_recv > 0;
@@ -399,5 +409,32 @@ mod tests {
             assert_eq!(app.hosts, ["192.0.2.1", "Z.example", "a.example"]);
             assert_eq!(app.hosts.capacity(), app.hosts.len());
         }
+
+        // A usage record can come from another local port. An IP match
+        // still supplies its name; unmatched IPs fall back to their address.
+        // Four active rows use the sparse lookup, five the full index.
+        for n in [4usize, 5] {
+            for (i, &id) in [3u8, 3, 5, 65, 66][..n].iter().enumerate() {
+                let addr = std::net::Ipv4Addr::new(192, 0, 2, id).into();
+                lock_agg(&agg).record_remote("fixture", addr, 52000 + i as u16, 1, 2);
+            }
+            tracker.tick_from_snapshot(2_000 + n as u64, Snapshot::new());
+            let mut rows = tracker.take_host_usage();
+            rows.sort_by(|a, b| a.host.cmp(&b.host));
+            let actual: Vec<_> = rows.iter().map(|r| (r.host.as_str(), r.bytes.sent)).collect();
+            let mut expected = vec![("192.0.2.65", 1), ("Z.example", 2), ("a.example", 1)];
+            if n == 5 {
+                expected.insert(1, ("192.0.2.66", 1));
+            }
+            assert_eq!(actual, expected);
+        }
+
+        // A consumer that skips a tick must not receive stale usage later.
+        lock_agg(&agg).record_remote("fixture", addr, 51064, 13, 17);
+        tracker.tick_from_snapshot(3_000, Snapshot::new());
+        let expired = tracker.tick_from_snapshot(4_001, Snapshot::new());
+        assert!(tracker.take_host_usage().is_empty());
+        assert_eq!(expired.apps[0].connections, 0);
+        assert!(expired.apps[0].hosts.is_empty());
     }
 }

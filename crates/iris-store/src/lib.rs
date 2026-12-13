@@ -574,12 +574,21 @@ impl Store {
 
     /// every host an app has exchanged data with, as recorded so far
     pub fn hosts_for(&self, app: &AppId) -> Vec<String> {
+        self.fold_hosts(app, |hosts: &mut Vec<_>, host| hosts.push(host.to_owned()))
+    }
+
+    /// accumulate one app's distinct hosts directly from SQLite. a failed read
+    /// returns the default instead of a partial result, just like [`Self::hosts_for`].
+    pub fn fold_hosts<T: Default>(&self, app: &AppId, mut add: impl FnMut(&mut T, &str)) -> T {
         self.conn
             .prepare_cached("SELECT DISTINCT host FROM host_usage WHERE path = ?1")
             .and_then(|mut statement| {
-                statement
-                    .query_map([app.as_str()], |row| row.get(0))?
-                    .collect()
+                let mut rows = statement.query([app.as_str()])?;
+                let mut result = T::default();
+                while let Some(row) = rows.next()? {
+                    add(&mut result, row.get_ref(0)?.as_str()?);
+                }
+                Ok(result)
             })
             .unwrap_or_default()
     }
@@ -1396,6 +1405,32 @@ mod tests {
 
         store.prune_usage(2 * hour);
         assert_eq!(store.host_usage(None, 0, 3 * hour).len(), 1);
+    }
+
+    #[test]
+    fn host_history_folds_distinct_names_and_discards_partial_reads() {
+        let s = Store::open_in_memory().unwrap();
+        let app = AppId::from_path("app");
+        s.conn
+            .execute_batch(
+                "INSERT INTO host_usage(path, host, bucket) VALUES
+                 ('app', 'api.example', 0), ('app', 'api.example', 3600000),
+                 ('app', 'cdn.example', 0), ('other', 'other.example', 0)",
+            )
+            .unwrap();
+        let count = || s.fold_hosts(&app, |n: &mut usize, _| *n += 1);
+        assert_eq!(count(), 2);
+        let mut names = s.hosts_for(&app);
+        names.sort();
+        assert_eq!(names, ["api.example", "cdn.example"]);
+
+        // SQLite allows a blob in a text column. Never return only the names
+        // read before a conversion error.
+        s.conn
+            .execute("INSERT INTO host_usage(path, host, bucket) VALUES ('app', x'FF', 0)", [])
+            .unwrap();
+        assert_eq!(count(), 0);
+        assert!(s.hosts_for(&app).is_empty());
     }
 
     #[test]

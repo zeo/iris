@@ -123,12 +123,14 @@ impl Watcher {
             let known = match self.domains.get_mut(row.app.as_str()) {
                 Some(known) => known,
                 None => self.domains.entry(row.app.0.clone()).or_insert_with(|| {
-                    store
-                        .hosts_for(&row.app)
-                        .iter()
-                        .filter_map(|host| registrable(host))
-                        .map(Cow::into_owned)
-                        .collect()
+                    store.fold_hosts(&row.app, |domains: &mut HashSet<String>, host| {
+                        let Some(domain) = registrable(host) else {
+                            return;
+                        };
+                        if !domains.contains(domain.as_ref()) {
+                            domains.insert(domain.into_owned());
+                        }
+                    })
                 }),
             };
             if known.contains(domain.as_ref()) {
@@ -350,15 +352,19 @@ mod tests {
             bytes: ByteCounts { sent: 1, recv: 1 },
         };
         let now = NEW_HOST_LEARNING_MS + 1;
-        store.record_host_usage(now - 1, &[row("cdn.Existing.Co.UK.")]);
+        store.record_host_usage(
+            now - 1,
+            &[row("cdn.Existing.Co.UK."), row("media.existing.co.uk"), row("api.service.test"), row("192.0.2.1")],
+        );
         let mut watcher = Watcher::default();
         for n in 0..2 {
             watcher.domains.clear();
             let at = now + n * 1000;
-            let known = [row("api.existing.co.uk"), row("::FFFF:192.0.2.1")];
+            let known = [row("api.existing.co.uk"), row("assets.service.test"), row("::FFFF:192.0.2.1")];
             assert!(watcher
                 .observe(&tick(at, 0), &known, None, &store)
                 .is_empty());
+            assert_eq!(watcher.domains[app.as_str()].len(), 2);
         }
         let fresh = [
             row("one.example"),

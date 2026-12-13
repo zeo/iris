@@ -43,8 +43,28 @@ export function Alerts() {
   onMount(() => {
     initAlerts();
     refreshAlerts();
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
-    onCleanup(() => clearInterval(timer));
+    // Only the visible list needs a relative-time clock or blocked-log poll.
+    // Preserve a short hide's deadline; catch up once after a long absence.
+    const period = 30_000;
+    let last = now();
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
+      if (document.hidden) return;
+      const at = Date.now();
+      if (at < last || at - last >= period) {
+        last = at;
+        setNow(at);
+      }
+      timer = window.setTimeout(schedule, last + period - at);
+    };
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
+    onCleanup(() => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    });
   });
 
   // the store can hold hundreds of alerts; render a bounded window so we don't

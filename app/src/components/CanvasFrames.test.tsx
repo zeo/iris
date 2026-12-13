@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+import { createSignal } from "solid-js";
+import { render } from "solid-js/web";
+import { afterEach, expect, it, vi } from "vitest";
+import { BandwidthGraph, type Sample } from "./BandwidthGraph";
+import { Sparkline } from "./Sparkline";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function fixture(size: number) {
+  let hidden = false;
+  let next = 0;
+  let resize: () => void = () => {};
+  const frames = new Map<number, FrameRequestCallback>();
+  const draw = vi.fn();
+  const disconnect = vi.fn();
+  const gradient = { addColorStop() {} };
+  const context = new Proxy({ clearRect: draw, createLinearGradient: () => gradient }, {
+    get: (target, key) => Reflect.get(target, key) ?? (() => {}),
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => size);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => size);
+  vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => {
+    frames.set(next, fn);
+    return next++;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(fn: () => void) { resize = fn; }
+    observe() {}
+    disconnect = disconnect;
+  });
+  const flush = () => {
+    const queue = [...frames.values()];
+    frames.clear();
+    queue.forEach((f) => f(0));
+  };
+  const show = (visible: boolean) => {
+    hidden = !visible;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  return { frames, draw, flush, show, disconnect, layout: (n: number) => { size = n; resize(); } };
+}
+
+it("cancels a pending graph frame and paints the latest state on return", () => {
+  const ui = fixture(100);
+  const [data, setData] = createSignal<Sample[]>([]);
+  const host = document.createElement("div");
+  const dispose = render(() => <><BandwidthGraph data={data} /><Sparkline data={data} /></>, host);
+  try {
+    expect(ui.frames.size).toBe(1);
+    expect(ui.draw).toHaveBeenCalledTimes(1); // titlebar paints synchronously
+    ui.show(false);
+    setData([{ sent: 1, recv: 2 }, { sent: 3, recv: 4 }]);
+    window.dispatchEvent(new Event("resize"));
+    expect(ui.frames.size).toBe(0);
+    expect(ui.draw).toHaveBeenCalledTimes(1);
+    ui.layout(200);
+    ui.show(true);
+    window.dispatchEvent(new Event("resize"));
+    expect(ui.frames.size).toBe(2);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(3);
+    expect(ui.draw).toHaveBeenLastCalledWith(0, 0, 200, 200);
+    setData([]);
+    expect(ui.draw).toHaveBeenCalledTimes(4);
+  } finally {
+    dispose();
+  }
+  expect(ui.frames.size).toBe(0);
+  ui.show(true);
+  expect(ui.frames.size).toBe(0);
+});
+
+it("waits for a collapsed sparkline to be sized without polling frames", () => {
+  const ui = fixture(0);
+  const dispose = render(() => <Sparkline />, document.createElement("div"));
+  try {
+    ui.layout(0);
+    expect(ui.frames.size).toBe(0);
+    ui.layout(80);
+    expect(ui.frames.size).toBe(1);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(1);
+    expect(ui.disconnect).toHaveBeenCalledTimes(1);
+  } finally {
+    dispose();
+  }
+});
+
+it("releases a pending size observer and never wakes an unmounted panel", () => {
+  const ui = fixture(0);
+  ui.show(false);
+  const dispose = render(() => <Sparkline />, document.createElement("div"));
+  expect(ui.frames.size).toBe(0);
+  ui.show(true);
+  ui.flush();
+  expect(ui.frames.size).toBe(0);
+  dispose();
+  expect(ui.disconnect).toHaveBeenCalledTimes(1);
+  ui.layout(80); // a late observer callback
+  expect(ui.frames.size).toBe(0);
+});
+
+it("retains a resize retry without ResizeObserver and suspends it while hidden", () => {
+  const ui = fixture(0);
+  vi.stubGlobal("ResizeObserver", undefined);
+  const dispose = render(() => <Sparkline />, document.createElement("div"));
+  try {
+    expect(ui.frames.size).toBe(1);
+    ui.show(false);
+    expect(ui.frames.size).toBe(0);
+    ui.layout(80);
+    ui.show(true);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(1);
+    expect(ui.frames.size).toBe(0);
+  } finally {
+    dispose();
+  }
+});

@@ -1,5 +1,5 @@
 import { createEffect, onCleanup, onMount } from "solid-js";
-import { syncCanvasSize } from "../lib/canvas";
+import { canvasFrames, syncCanvasSize } from "../lib/canvas";
 import type { Sample } from "./BandwidthGraph";
 
 function css(el: HTMLElement, name: string): string {
@@ -13,8 +13,7 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
 
   onMount(() => {
     const ctx = canvas.getContext("2d")!;
-    let raf = 0;
-    let resizePending = false;
+    let waiting: ResizeObserver | undefined;
     let cachedW = 0;
     let cachedH = 0;
     let cachedDpr = 0;
@@ -42,9 +41,20 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
         readSize();
       }
       if (cachedW <= 0 || cachedH <= 0) {
-        scheduleResize();
+        // A collapsed panel can stay at zero size indefinitely. Wait for
+        // layout instead of requesting another frame on every refresh.
+        if (typeof ResizeObserver === "undefined") {
+          scheduleResize();
+        } else if (!waiting) {
+          waiting = new ResizeObserver(() => {
+            if (waiting && canvas.clientWidth && canvas.clientHeight) scheduleResize();
+          });
+          waiting.observe(canvas);
+        }
         return;
       }
+      waiting?.disconnect();
+      waiting = undefined;
       const w = cachedW;
       const h = cachedH;
       syncCanvasSize(canvas, w, h, cachedDpr);
@@ -91,25 +101,20 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
       ctx.stroke();
     };
 
-    const scheduleResize = () => {
-      if (resizePending) return;
-      resizePending = true;
-      raf = requestAnimationFrame(() => {
-        resizePending = false;
-        readSize();
-        draw(props.data?.() ?? []);
-      });
-    };
-
-    // draw synchronously inside the tick batch so readout and sparkline share one frame
-    createEffect(() => {
-      props.theme;
+    const scheduleResize = canvasFrames(() => {
+      readSize();
       draw(props.data?.() ?? []);
     });
-    window.addEventListener("resize", scheduleResize);
+
+    // Keep tracking samples even when hidden, but only draw visible updates.
+    createEffect(() => {
+      props.theme;
+      const samples = props.data?.() ?? [];
+      if (!document.hidden && !waiting) draw(samples);
+    });
     onCleanup(() => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener("resize", scheduleResize);
+      waiting?.disconnect();
+      waiting = undefined;
     });
   });
 

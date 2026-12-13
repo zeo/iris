@@ -1,5 +1,5 @@
-import { createEffect, onCleanup, onMount } from "solid-js";
-import { syncCanvasSize } from "../lib/canvas";
+import { createEffect, onMount } from "solid-js";
+import { canvasFrames, syncCanvasSize } from "../lib/canvas";
 
 // a sample the graph plots: sent/received bytes-per-second at a moment. the ring
 // is filled by the live stream once the engine is running; until then the scope
@@ -23,10 +23,7 @@ export function BandwidthGraph(props: {
 
   onMount(() => {
     const ctx = canvas.getContext("2d")!;
-    let raf = 0;
-    let looping = false;
-
-    const frame = () => {
+    const request = canvasFrames(() => {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
@@ -98,7 +95,6 @@ export function BandwidthGraph(props: {
         ctx.fillText("NO SIGNAL", w / 2, h / 2);
         ctx.restore();
 
-        looping = false;
         return;
       }
 
@@ -133,27 +129,12 @@ export function BandwidthGraph(props: {
       samples.forEach((s, i) => (i ? ctx.lineTo(x(i), y(s.sent)) : ctx.moveTo(x(i), y(s.sent))));
       ctx.stroke();
       ctx.globalAlpha = 1;
-
-      // live view repaints on new data, not on a free-running loop
-      looping = false;
-    };
-
-    const request = () => {
-      if (!looping) {
-        looping = true;
-        raf = requestAnimationFrame(frame);
-      }
-    };
+    });
 
     // repaint only when the ring changes
     createEffect(() => {
       props.data?.();
       request();
-    });
-    window.addEventListener("resize", request);
-    onCleanup(() => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener("resize", request);
     });
   });
 

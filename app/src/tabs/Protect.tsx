@@ -272,6 +272,11 @@ export function Protect() {
   const liveRows = () => partitionedRows().live;
   const inactiveRows = () => partitionedRows().inactive;
 
+  // The virtual rows have fixed height. A fresh sample can change every
+  // row's contents without changing either section's scroll extent.
+  const liveCount = createMemo(() => liveRows().length);
+  const inactiveCount = createMemo(() => inactiveRows().length);
+
   let sectionEl: HTMLElement | undefined;
   let scroller: HTMLElement | null = null;
   const [tbodyEl, setTbodyEl] = createSignal<HTMLTableSectionElement>();
@@ -332,9 +337,13 @@ export function Protect() {
     // sync scrollTop when filters shrink the table and clamp scroll position
     query();
     filter();
-    liveRows().length;
-    inactiveRows().length;
+    sort();
+    sortDirection();
+    liveCount();
+    inactiveCount();
     showInactive();
+    // An open picker above the table can grow or shrink with live apps.
+    if (adding()) liveRows();
     if (!scroller) return;
     const frame = requestAnimationFrame(() => {
       if (scroller) setScrollTop(scroller.scrollTop);
@@ -343,7 +352,7 @@ export function Protect() {
   });
 
   const liveWindow = createMemo(
-    () => visibleRowWindow(liveRows().length, scrollTop(), viewportHeight(), tbodyOffsetTop()),
+    () => visibleRowWindow(liveCount(), scrollTop(), viewportHeight(), tbodyOffsetTop()),
     undefined,
     { equals: rowWindowEqual },
   );
@@ -355,8 +364,8 @@ export function Protect() {
   const inactiveWindow = createMemo(
     () => {
       if (!showInactive()) return { start: 0, end: 0, topPx: 0, bottomPx: 0 };
-      const offset = tbodyOffsetTop() + (liveRows().length + 1) * PROTECT_ROW_HEIGHT;
-      return visibleRowWindow(inactiveRows().length, scrollTop(), viewportHeight(), offset);
+      const offset = tbodyOffsetTop() + (liveCount() + 1) * PROTECT_ROW_HEIGHT;
+      return visibleRowWindow(inactiveCount(), scrollTop(), viewportHeight(), offset);
     },
     undefined,
     { equals: rowWindowEqual },

@@ -888,22 +888,22 @@ impl Store {
             }
         };
         if id > 0 {
-            // keep the alert log bounded: acknowledged alerts are history, so retain
-            // only the most recent, while unacknowledged ones stay until acted on.
-            // without this the table grows for the life of the install (nothing else
-            // ever deletes from it)
+            // Find the newest matching row past each retention limit. Its
+            // unique id cuts off the older matches without building a set of
+            // every id we keep. At or below the cap it returns NULL,
+            // so the comparison deletes nothing.
             const KEEP_ACKED_ALERTS: i64 = 1000;
             let _ = self.conn.execute(
-                "DELETE FROM alerts WHERE acknowledged = 1 AND id NOT IN \
-                 (SELECT id FROM alerts WHERE acknowledged = 1 ORDER BY id DESC LIMIT ?1)",
+                "DELETE FROM alerts WHERE acknowledged = 1 AND id <= \
+                 (SELECT id FROM alerts WHERE acknowledged = 1 ORDER BY id DESC LIMIT 1 OFFSET ?1)",
                 params![KEEP_ACKED_ALERTS],
             );
             if matches!(kind, AlertKind::Watch { .. }) {
                 const KEEP_WATCH_ALERTS: i64 = 1000;
                 let _ = self.conn.execute(
-                    "DELETE FROM alerts WHERE kind LIKE '{\"kind\":\"watch\",%' AND id NOT IN \
+                    "DELETE FROM alerts WHERE kind LIKE '{\"kind\":\"watch\",%' AND id <= \
                      (SELECT id FROM alerts WHERE kind LIKE '{\"kind\":\"watch\",%' \
-                      ORDER BY id DESC LIMIT ?1)",
+                      ORDER BY id DESC LIMIT 1 OFFSET ?1)",
                     params![KEEP_WATCH_ALERTS],
                 );
             }
@@ -913,17 +913,17 @@ impl Store {
                 const KEEP_NEW_APP_ALERTS: i64 = 500;
                 let _ = self.conn.execute(
                     "DELETE FROM alerts WHERE acknowledged = 0 AND kind LIKE '{\"kind\":\"new_app\",%' \
-                     AND id NOT IN (SELECT id FROM alerts WHERE acknowledged = 0 \
-                      AND kind LIKE '{\"kind\":\"new_app\",%' ORDER BY id DESC LIMIT ?1)",
+                     AND id <= (SELECT id FROM alerts WHERE acknowledged = 0 \
+                      AND kind LIKE '{\"kind\":\"new_app\",%' ORDER BY id DESC LIMIT 1 OFFSET ?1)",
                     params![KEEP_NEW_APP_ALERTS],
                 );
             }
             if matches!(kind, AlertKind::Plugin { .. }) {
                 const KEEP_PLUGIN_ALERTS: i64 = 1000;
                 let _ = self.conn.execute(
-                    "DELETE FROM alerts WHERE kind LIKE '{\"kind\":\"plugin\",%' AND id NOT IN \
+                    "DELETE FROM alerts WHERE kind LIKE '{\"kind\":\"plugin\",%' AND id <= \
                      (SELECT id FROM alerts WHERE kind LIKE '{\"kind\":\"plugin\",%' \
-                      ORDER BY id DESC LIMIT ?1)",
+                      ORDER BY id DESC LIMIT 1 OFFSET ?1)",
                     params![KEEP_PLUGIN_ALERTS],
                 );
             }
@@ -1980,6 +1980,42 @@ mod tests {
         let prompts = s.list_prompt_alerts();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].id, prompt.id);
+    }
+
+    #[test]
+    fn alert_cutoffs_follow_matching_ids_across_gaps_and_other_kinds() {
+        let s = Store::open_in_memory().unwrap();
+        let other = AlertKind::Plugin { source: "fixture".into(), message: "other".into() };
+        let watch = AlertKind::Watch {
+            reason: iris_core::WatchReason::TrafficSpike,
+            app: None,
+            message: "watch".into(),
+        };
+        let oldest = s.insert_alert(&other, 100);
+        let mut expected = vec![oldest.id];
+        {
+            let other = serde_json::to_string(&other).unwrap();
+            let watch = serde_json::to_string(&watch).unwrap();
+            let mut add = s.conn.prepare(
+                "INSERT INTO alerts(id, at_ms, kind, acknowledged) VALUES (?1, 100, ?2, ?3)",
+            ).unwrap();
+            for n in 1..=1002i64 {
+                add.execute(params![3 * n, other, 1]).unwrap();
+                add.execute(params![3 * n + 1, watch, 0]).unwrap();
+                // Keep 1,000 acknowledged rows and 999 prior watch rows.
+                if n > 2 {
+                    expected.push(3 * n);
+                }
+                if n > 3 {
+                    expected.push(3 * n + 1);
+                }
+            }
+        }
+        expected.push(s.insert_alert(&watch, 1).id);
+        let mut stmt = s.conn.prepare("SELECT id FROM alerts ORDER BY id").unwrap();
+        let ids = stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ids, expected);
     }
 
     #[test]

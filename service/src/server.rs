@@ -10,7 +10,6 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::select;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
 
 /// what the UI is told when a rule change arrives without the delegated grant.
 /// the app matches on it to decide whether to retry the change elevated.
@@ -193,23 +192,7 @@ async fn handle(
 
     let mut feed = Feed::Off;
     let mut events = engine.subscribe();
-    let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
-    tokio::spawn(async move {
-        loop {
-            let frame = transport::read_frame::<_, ClientMessage>(&mut recv).await;
-            let done = !matches!(frame, Ok(Some(_)));
-            if incoming_tx
-                .send(frame.and_then(|msg| {
-                    msg.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
-                }))
-                .await
-                .is_err()
-                || done
-            {
-                break;
-            }
-        }
-    });
+    let mut incoming_rx = transport::incoming::<_, ClientMessage>(recv);
 
     loop {
         select! {

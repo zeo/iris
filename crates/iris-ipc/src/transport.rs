@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::mpsc;
 
 pub use interprocess::local_socket::tokio::{Listener, Stream};
 
@@ -184,6 +185,35 @@ pub fn peer_pid(stream: &Stream) -> io::Result<u32> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer pid unavailable"))
 }
 
+/// Keep a session's reads independent of its writes. A partially read frame must
+/// survive other select branches, but not the session itself: even a silent
+/// peer keeps the shared stream alive until this reader lets go.
+pub fn incoming<R, T>(mut recv: R) -> mpsc::Receiver<io::Result<T>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let forward = async {
+            loop {
+                let frame = read_frame(&mut recv)
+                    .await
+                    .and_then(|msg| msg.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof)));
+                let done = frame.is_err();
+                if tx.send(frame).await.is_err() || done {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tx.closed() => {}
+            _ = forward => {}
+        }
+    });
+    rx
+}
+
 /// write one length-prefixed bincode frame.
 pub async fn write_frame<W, T>(w: &mut W, msg: &T) -> io::Result<()>
 where
@@ -237,4 +267,44 @@ where
     let msg = bincode::deserialize(&payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{incoming, write_frame};
+    use crate::message::{ClientMessage, ServerMessage};
+    use std::io::ErrorKind;
+    use std::time::Duration;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn closing_the_session_releases_a_partial_read_without_peer_eof() {
+        // A one-byte pipe forces the reader to start the frame before the
+        // write completes. The peer sends no more bytes and stays open.
+        let (mut peer, stream) = duplex(1);
+        let frames = incoming::<_, ServerMessage>(stream);
+        peer.write_all(&[32, 0, 0, 0, 1, 2]).await.unwrap();
+        drop(frames);
+        let mut buf = [0];
+        let read = timeout(Duration::from_secs(3), peer.read(&mut buf)).await;
+        assert_eq!(read.unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_delivers_each_frame_then_one_terminal_error() {
+        let (mut peer, stream) = duplex(4096);
+        let mut frames = incoming::<_, ClientMessage>(stream);
+        for req in 0..32 {
+            write_frame(&mut peer, &ClientMessage::Ping { req }).await.unwrap();
+        }
+        peer.shutdown().await.unwrap();
+        for req in 0..32 {
+            let frame = frames.recv().await.unwrap().unwrap();
+            assert_eq!(frame, ClientMessage::Ping { req });
+        }
+        let err = frames.recv().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(frames.recv().await.is_none());
+    }
 }

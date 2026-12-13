@@ -535,23 +535,7 @@ async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::R
     // detectable; a hung transport would otherwise read as online forever
     let mut last_inbound = tokio::time::Instant::now();
     let mut pending: HashMap<u64, oneshot::Sender<Reply>> = HashMap::new();
-    let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
-    tokio::spawn(async move {
-        loop {
-            let frame = transport::read_frame::<_, ServerMessage>(&mut recv).await;
-            let done = !matches!(frame, Ok(Some(_)));
-            if incoming_tx
-                .send(frame.and_then(|msg| {
-                    msg.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
-                }))
-                .await
-                .is_err()
-                || done
-            {
-                break;
-            }
-        }
-    });
+    let mut incoming_rx = transport::incoming::<_, ServerMessage>(recv);
 
     loop {
         tokio::select! {

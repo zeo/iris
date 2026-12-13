@@ -21,6 +21,24 @@ import { persisted } from "../lib/persist";
 
 const FILTERS = ["all", "new apps", "blocks", "flags"] as const;
 
+// A refresh returns fresh objects even for notices already on screen.
+// Keep the original For key only for an exact match, never a pending prompt.
+function sameNotice(old: Alert, fresh: Alert): boolean {
+  if (old.at_ms !== fresh.at_ms || old.acknowledged !== fresh.acknowledged) return false;
+  const a = old.kind;
+  const b = fresh.kind;
+  if (a.kind === "plugin") {
+    return b.kind === "plugin" && a.source === b.source && a.message === b.message;
+  }
+  if (a.kind === "watch") {
+    return b.kind === "watch" && a.app === b.app && a.reason === b.reason && a.message === b.message;
+  }
+  if (a.kind !== "new_app" || b.kind !== "new_app" || needsDecision(old) || needsDecision(fresh)) return false;
+  if (a.app !== b.app || a.direction !== b.direction) return false;
+  if (!a.remote || !b.remote) return a.remote === b.remote;
+  return a.remote.protocol === b.remote.protocol && a.remote.addr === b.remote.addr && a.remote.port === b.remote.port;
+}
+
 function ago(atMs: number, nowMs: number): string {
   const s = Math.max(0, Math.floor((nowMs - atMs) / 1000));
   if (s < 60) return `${s}s ago`;
@@ -57,7 +75,25 @@ export function Alerts() {
     else if (f === "flags") a = a.filter((x) => x.kind.kind === "plugin" || x.kind.kind === "watch");
     return a;
   });
-  const shown = createMemo(() => list().slice(0, RENDER_CAP));
+  const shown = createMemo<Alert[]>((previous) => {
+    const rows = list().slice(0, RENDER_CAP);
+    if (!previous.length || !rows.length) return rows;
+    // Same order or one new arrival: no index needed. For a larger
+    // reshuffle (including filters), match by durable id rather than slot.
+    const offset = rows[0].id === previous[0].id ? 0 : 1;
+    const aligned = rows.length > offset && rows.every((row, i) => i < offset || row.id === previous[i - offset]?.id);
+    const byId = aligned ? null : new Map<number, Alert>();
+    if (byId) for (const old of previous) byId.set(old.id, old);
+    for (let i = aligned ? offset : 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.id <= 0) continue; // id 0 is shared by alerts the store could not persist
+      const old = byId ? byId.get(row.id) : previous[i - offset];
+      if (!old) continue;
+      byId?.delete(row.id);
+      if (row !== old && sameNotice(old, row)) rows[i] = old;
+    }
+    return rows;
+  }, []);
   // the blocks filter reads the blocked log rather than alerts, refetched on
   // the coarse clock while it is open
   const [blocked] = createResource(

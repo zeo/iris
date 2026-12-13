@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { render } from "solid-js/web";
 import { expect, it, vi } from "vitest";
-import type { BlockedConnection } from "../lib/alerts";
+import { refreshAlerts, type Alert, type BlockedConnection } from "../lib/alerts";
 import { invoke } from "../lib/host";
 import { Alerts } from "./Alerts";
 
@@ -130,4 +130,64 @@ it("pauses blocked-log polling while hidden, preserves short deadlines and catch
     localStorage.removeItem("alerts.filter");
   }
   expect(reads).toBe(4);
+});
+
+it("keeps unchanged notices on refresh without reusing decision prompts or unpersisted ids", async () => {
+  const at_ms = Date.now();
+  const flag: Alert = {
+    id: 8, at_ms, acknowledged: false,
+    kind: { kind: "plugin", source: "fixture", message: "old message" },
+  };
+  const watch: Alert = {
+    id: 7, at_ms, acknowledged: false,
+    kind: { kind: "watch", reason: "new_host", app: "/fixture", message: "old destination" },
+  };
+  const pending: Alert = {
+    id: 6, at_ms, acknowledged: false,
+    kind: {
+      kind: "new_app", app: "/fixture", direction: "outbound",
+      remote: { addr: "192.0.2.1", port: 443, protocol: "tcp" },
+    },
+  };
+  const settled = { ...pending, id: 5, acknowledged: true };
+  const temporary = { ...flag, id: 0 };
+  let log = [flag, watch, pending, settled, temporary];
+  vi.mocked(invoke).mockClear().mockImplementation(async (name) =>
+    name === "list_alerts" ? structuredClone(log) : null,
+  );
+  const host = document.createElement("div");
+  const dispose = render(Alerts, host);
+  const rows = () => host.querySelectorAll(".row.alert");
+  try {
+    await refreshAlerts();
+    const [a, b, prompt, read, temp] = Array.from(rows());
+    await refreshAlerts();
+    expect(rows()[0]).toBe(a);
+    expect(rows()[1]).toBe(b);
+    expect(rows()[2]).not.toBe(prompt);
+    expect(rows()[2].querySelectorAll(".alert-decision")).toHaveLength(2);
+    expect(rows()[3]).toBe(read);
+    expect(rows()[4]).not.toBe(temp);
+
+    log = [{ ...flag, id: 9 }, ...log];
+    await refreshAlerts();
+    expect(rows()[1]).toBe(a);
+    expect(rows()[2]).toBe(b);
+    log = [
+      { ...watch, kind: { kind: "watch", reason: "quota", app: null, message: "new message" } },
+      { ...flag, acknowledged: true },
+      { ...settled, acknowledged: false },
+      { ...pending, acknowledged: true },
+    ];
+    await refreshAlerts();
+    expect(rows()).toHaveLength(4);
+    expect(rows()[0].textContent).toContain("new message");
+    expect(rows()[0].textContent).toContain("Data quota");
+    expect(rows()[1].classList.contains("unread")).toBe(false);
+    expect(rows()[2].querySelectorAll(".alert-decision")).toHaveLength(2);
+    expect(rows()[3].querySelector(".alert-decision")).toBeNull();
+    expect(vi.mocked(invoke).mock.calls.every(([name]) => ["app_icon", "list_alerts"].includes(name))).toBe(true);
+  } finally {
+    dispose();
+  }
 });

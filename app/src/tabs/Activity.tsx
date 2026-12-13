@@ -315,7 +315,7 @@ export function Activity() {
 
 function ConnRow(props: { c: Conn; onSelect: () => void }) {
   const c = () => props.c;
-  const out = () => c().direction === "outbound";
+  const out = createMemo(() => c().direction === "outbound");
   return (
     <tr
       class="conn-row"

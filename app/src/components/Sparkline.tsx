@@ -1,5 +1,5 @@
 import { createEffect, onCleanup, onMount } from "solid-js";
-import { canvasFrames, syncCanvasSize } from "../lib/canvas";
+import { canvasFrames, skipQuietFrame } from "../lib/canvas";
 import type { Sample } from "./BandwidthGraph";
 
 function css(el: HTMLElement, name: string): string {
@@ -13,6 +13,7 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
 
   onMount(() => {
     const ctx = canvas.getContext("2d")!;
+    const unchanged = skipQuietFrame(canvas);
     let waiting: ResizeObserver | undefined;
     let cachedW = 0;
     let cachedH = 0;
@@ -35,7 +36,7 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
       live = css(canvas, "--live") || "#f4f4f4";
     };
 
-    const draw = (samples: Sample[]) => {
+    const draw = (samples: Sample[], force = false) => {
       const dpr = window.devicePixelRatio || 1;
       if (cachedW <= 0 || cachedH <= 0 || dpr !== cachedDpr) {
         readSize();
@@ -57,7 +58,7 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
       waiting = undefined;
       const w = cachedW;
       const h = cachedH;
-      syncCanvasSize(canvas, w, h, cachedDpr);
+      if (unchanged(samples, w, h, cachedDpr, force)) return;
       ctx.setTransform(cachedDpr, 0, 0, cachedDpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
@@ -101,9 +102,9 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
       ctx.stroke();
     };
 
-    const scheduleResize = canvasFrames(() => {
+    const scheduleResize = canvasFrames(canvas, () => {
       readSize();
-      draw(props.data?.() ?? []);
+      draw(props.data?.() ?? [], true);
     });
 
     // Keep tracking samples even when hidden, but only draw visible updates.

@@ -1,17 +1,51 @@
 import { onCleanup } from "solid-js";
+import type { Sample } from "../components/BandwidthGraph";
 
 // Canvas backing dimensions are integers, even at fractional display scales.
 // Assigning either dimension resets the bitmap and the drawing state.
 export function syncCanvasSize(canvas: HTMLCanvasElement, w: number, h: number, dpr: number) {
   const width = Math.trunc(w * dpr);
   const height = Math.trunc(h * dpr);
-  if (canvas.width !== width) canvas.width = width;
-  if (canvas.height !== height) canvas.height = height;
+  const resizeW = canvas.width !== width;
+  const resizeH = canvas.height !== height;
+  if (resizeW) canvas.width = width;
+  if (resizeH) canvas.height = height;
+  return resizeW || resizeH;
+}
+
+function idle(samples: Sample[]) {
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (samples[i].sent !== 0 || samples[i].recv !== 0) return false;
+  }
+  return true;
+}
+
+// A full, quiet ring advances every second but plots the same lines.
+// Remember only the geometry and theme, never a caller's sample array.
+export function skipQuietFrame(canvas: HTMLCanvasElement) {
+  let last: { n: number; w: number; h: number; dpr: number; theme?: string } | undefined;
+
+  return (samples: Sample[], w: number, h: number, dpr: number, force = false) => {
+    const resized = syncCanvasSize(canvas, w, h, dpr);
+    const n = samples.length;
+    if (n >= 2 && idle(samples)) {
+      const theme = document.documentElement.dataset.theme;
+      if (
+        !force && !resized && last?.n === n && last.w === w && last.h === h &&
+        last.dpr === dpr && last.theme === theme
+      ) return true;
+      last = { n, w, h, dpr, theme };
+    } else {
+      last = undefined;
+    }
+    return false;
+  };
 }
 
 // Coalesce resize and data events, but don't leave a paint queued in a
 // hidden window. On return, reread the current samples, dimensions and DPR.
-export function canvasFrames(paint: () => void) {
+export function canvasFrames(canvas: HTMLCanvasElement, paint: (force: boolean) => void) {
+  let force = false;
   let frame: number | undefined;
   const cancel = () => {
     if (frame !== undefined) cancelAnimationFrame(frame);
@@ -21,15 +55,24 @@ export function canvasFrames(paint: () => void) {
     if (document.hidden || frame !== undefined) return;
     frame = requestAnimationFrame(() => {
       frame = undefined;
-      if (!document.hidden) paint();
+      if (document.hidden) return;
+      const redraw = force;
+      force = false;
+      paint(redraw);
     });
   };
-  const visibility = () => (document.hidden ? cancel() : request());
-  window.addEventListener("resize", request);
+  const invalidate = () => {
+    force = true;
+    request();
+  };
+  const visibility = () => (document.hidden ? cancel() : invalidate());
+  window.addEventListener("resize", invalidate);
+  canvas.addEventListener("contextrestored", invalidate);
   document.addEventListener("visibilitychange", visibility);
   onCleanup(() => {
     cancel();
-    window.removeEventListener("resize", request);
+    window.removeEventListener("resize", invalidate);
+    canvas.removeEventListener("contextrestored", invalidate);
     document.removeEventListener("visibilitychange", visibility);
   });
   return request;

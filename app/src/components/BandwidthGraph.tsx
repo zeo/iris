@@ -1,5 +1,5 @@
 import { createEffect, onMount } from "solid-js";
-import { canvasFrames, syncCanvasSize } from "../lib/canvas";
+import { canvasFrames, skipQuietFrame } from "../lib/canvas";
 
 // a sample the graph plots: sent/received bytes-per-second at a moment. the ring
 // is filled by the live stream once the engine is running; until then the scope
@@ -23,11 +23,13 @@ export function BandwidthGraph(props: {
 
   onMount(() => {
     const ctx = canvas.getContext("2d")!;
-    const request = canvasFrames(() => {
+    const unchanged = skipQuietFrame(canvas);
+    const request = canvasFrames(canvas, (force) => {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      syncCanvasSize(canvas, w, h, dpr);
+      const samples = props.data?.() ?? [];
+      if (unchanged(samples, w, h, dpr, force)) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
@@ -58,8 +60,6 @@ export function BandwidthGraph(props: {
         ctx.stroke();
       }
       ctx.globalAlpha = 1;
-
-      const samples = props.data?.() ?? [];
 
       if (samples.length < 2) {
         // idle: a soft baseline glow + a fixed scanline, "no signal"
@@ -99,8 +99,11 @@ export function BandwidthGraph(props: {
       }
 
       // live: scale to the peak in view, plot received (filled) + sent (line)
-      const peak = Math.max(1, ...samples.map((s) => Math.max(s.sent, s.recv)));
       const n = samples.length;
+      let peak = 1;
+      for (let i = 0; i < n; i++) {
+        peak = Math.max(peak, samples[i].sent, samples[i].recv);
+      }
       const x = (i: number) => (i / (n - 1)) * w;
       const y = (v: number) => h - (v / peak) * (h - 4) - 1;
 

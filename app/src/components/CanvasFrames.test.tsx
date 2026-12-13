@@ -124,3 +124,77 @@ it("retains a resize retry without ResizeObserver and suspends it while hidden",
     dispose();
   }
 });
+
+it("reuses only identical quiet plots, never a spike or the no-signal marker", () => {
+  const ui = fixture(100);
+  const silence = (n = 300): Sample[] => Array.from({ length: n }, () => ({ sent: 0, recv: 0 }));
+  const [data, setData] = createSignal(silence());
+  const host = document.createElement("div");
+  const dispose = render(() => <><BandwidthGraph data={data} /><Sparkline data={data} /></>, host);
+  const tick = (samples: Sample[], paints: number) => {
+    ui.draw.mockClear();
+    setData(samples);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(paints);
+  };
+  try {
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(2);
+    tick(silence(), 0);
+    for (const index of [0, 153, 299]) {
+      const samples = silence();
+      samples[index] = index ? { sent: 1, recv: 0 } : { sent: 0, recv: 1 };
+      tick(samples, 2);
+      tick(silence(), 2);
+      tick(silence(), 0);
+    }
+    tick(silence(299), 2);
+    tick(silence(1), 2);
+    tick(silence(1), 2);
+    tick(silence(), 2);
+  } finally {
+    dispose();
+  }
+});
+
+it("repaints quiet canvases on theme, scale, bitmap reset, visibility and context recovery", () => {
+  const ui = fixture(100);
+  const quiet = [{ sent: 0, recv: 0 }, { sent: 0, recv: 0 }];
+  const [data, setData] = createSignal(quiet);
+  const host = document.createElement("div");
+  const theme = document.documentElement.dataset;
+  const oldTheme = theme.theme;
+  vi.stubGlobal("devicePixelRatio", 1);
+  const dispose = render(() => <><BandwidthGraph data={data} /><Sparkline data={data} /></>, host);
+  const canvases = host.querySelectorAll("canvas");
+  const repaint = (action: () => void) => {
+    ui.draw.mockClear();
+    action();
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(2);
+  };
+  const tick = () => setData([...quiet]);
+  const restore = () => canvases.forEach((canvas) => canvas.dispatchEvent(new Event("contextrestored")));
+  try {
+    ui.flush();
+    theme.theme = oldTheme === "light" ? "dark" : "light";
+    repaint(tick);
+    vi.stubGlobal("devicePixelRatio", 1.001); // same integer backing dimensions
+    repaint(tick);
+    for (const canvas of canvases) canvas.width = 20;
+    repaint(tick);
+    repaint(() => window.dispatchEvent(new Event("resize")));
+    repaint(restore);
+    ui.show(false);
+    restore();
+    tick();
+    expect(ui.frames.size).toBe(0);
+    repaint(() => ui.show(true));
+  } finally {
+    dispose();
+    if (oldTheme === undefined) delete theme.theme;
+    else theme.theme = oldTheme;
+  }
+  restore();
+  expect(ui.frames.size).toBe(0);
+});

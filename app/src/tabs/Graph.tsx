@@ -7,6 +7,7 @@ import { rate } from "../lib/format";
 import { fileName } from "../lib/path";
 
 const RANGES = ["5m", "1h", "24h", "7d"] as const;
+type GraphRange = (typeof RANGES)[number];
 
 // One pair of byte totals per occupied time bucket, oldest first.
 type GraphBucket = [sent: number, recv: number];
@@ -24,13 +25,13 @@ const HISTORY: Record<string, { granularity: string; ms: number; widthSec: numbe
 // the scope: a live, scrolling picture of bandwidth, with the apps driving it
 // right now listed underneath.
 export function Graph() {
-  const [range, setRange] = createSignal<(typeof RANGES)[number]>("5m");
+  const [range, setRange] = createSignal<GraphRange>("5m");
 
   const [history] = createResource(
     () => ({ range: range(), online: engine.online() }),
-    async ({ range: r }): Promise<Sample[]> => {
+    async ({ range: r }): Promise<{ range: GraphRange; samples: Sample[] }> => {
       const cfg = HISTORY[r];
-      if (!cfg) return []; // 5m uses the live ring, not history
+      if (!cfg) return { range: r, samples: [] }; // 5m uses the live ring, not history
       const now = Date.now();
       try {
         const buckets = await invoke<GraphBucket[]>("get_graph_usage", {
@@ -38,18 +39,26 @@ export function Graph() {
           toMs: now,
           granularity: cfg.granularity,
         });
-        return buckets.map(([sent, recv]) => ({
+        const samples = buckets.map(([sent, recv]) => ({
           sent: sent / cfg.widthSec,
           recv: recv / cfg.widthSec,
         }));
+        return { range: r, samples };
       } catch {
-        return [];
+        return { range: r, samples: [] };
       }
     },
   );
 
-  const series = (): Sample[] => (range() === "5m" ? engine.ring() : history() ?? []);
-  const peak = () => series().reduce((m, s) => Math.max(m, s.sent, s.recv), 0);
+  // A refresh retains the last result. Keep it on reconnect, but don't
+  // show it or its peak under another window while that one is loading.
+  const series = (): Sample[] => {
+    const selected = range();
+    if (selected === "5m") return engine.ring();
+    const result = history();
+    return result?.range === selected ? result.samples : [];
+  };
+  const peak = createMemo(() => series().reduce((m, s) => Math.max(m, s.sent, s.recv), 0));
 
   const top = createMemo(() => {
     const limit = 6;

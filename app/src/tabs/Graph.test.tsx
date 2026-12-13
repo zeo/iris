@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { expect, it, vi } from "vitest";
-import { initEngine } from "../lib/engine";
+import { engine, initEngine } from "../lib/engine";
 import { Graph } from "./Graph";
 
 const mock = vi.hoisted(() => ({
@@ -135,6 +136,112 @@ it("uses compact history totals and scales each direction by the bucket width", 
   } finally {
     dispose();
     host.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+it("never displays a previous history window or peak under a newly selected range", async () => {
+  const day = Promise.withResolvers<[number, number][]>();
+  const back = Promise.withResolvers<[number, number][]>();
+  const week = Promise.withResolvers<[number, number][]>();
+  const late = Promise.withResolvers<[number, number][]>();
+  mock.history.mockReset()
+    .mockResolvedValueOnce([[6000, 0], [0, 60]])
+    .mockReturnValueOnce(day.promise)
+    .mockReturnValueOnce(back.promise)
+    .mockReturnValueOnce(week.promise)
+    .mockReturnValueOnce(late.promise);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Graph, host);
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  const peak = () => host.querySelector(".scope-foot b:last-child")?.textContent;
+  try {
+    const buttons = host.querySelectorAll<HTMLButtonElement>(".seg button");
+    const live = series();
+    buttons[1].click();
+    await settle();
+    const hour = series();
+    expect(hour).toEqual([{ sent: 100, recv: 0 }, { sent: 0, recv: 1 }]);
+    expect(peak()).toBe("100 B/s");
+
+    buttons[2].click();
+    expect(buttons[2].getAttribute("aria-pressed")).toBe("true");
+    expect(series()).toEqual([]);
+    expect(peak()).toBe("–");
+    buttons[1].click();
+    expect(series()).toBe(hour);
+    expect(peak()).toBe("100 B/s");
+
+    buttons[3].click();
+    back.resolve([[60, 120]]);
+    day.resolve([[3600, 7200], [0, 3600]]);
+    await settle();
+    expect(series()).toEqual([]);
+    week.resolve([[0, 864000], [86400, 0]]);
+    await settle();
+    expect(series()).toEqual([{ sent: 0, recv: 10 }, { sent: 1, recv: 0 }]);
+    expect(peak()).toBe("10 B/s");
+
+    buttons[1].click();
+    expect(series()).toEqual([]);
+    buttons[0].click();
+    expect(series()).toBe(live);
+    late.reject(new Error("late offline result"));
+    await settle();
+    expect(series()).toBe(live);
+    expect(mock.history).toHaveBeenCalledTimes(5);
+  } finally {
+    day.resolve([]);
+    back.resolve([]);
+    week.resolve([]);
+    late.resolve([]);
+    dispose();
+    host.remove();
+    mock.history.mockReset();
+  }
+});
+
+it("keeps the selected window on reconnect until its latest refresh settles", async () => {
+  const [online, setOnline] = createSignal(false);
+  vi.spyOn(engine, "online").mockImplementation(online);
+  const old = Promise.withResolvers<[number, number][]>();
+  const current = Promise.withResolvers<[number, number][]>();
+  mock.history.mockReset()
+    .mockResolvedValueOnce([[6000, 0]])
+    .mockReturnValueOnce(old.promise)
+    .mockReturnValueOnce(current.promise)
+    .mockRejectedValueOnce(new Error("offline"));
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Graph, host);
+  const peak = () => host.querySelector(".scope-foot b:last-child")?.textContent;
+  try {
+    host.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
+    await vi.waitFor(() => expect(peak()).toBe("100 B/s"));
+    const first = series();
+    setOnline(true);
+    expect(series()).toBe(first);
+    expect(peak()).toBe("100 B/s");
+    setOnline(false);
+    current.resolve([[120, 0]]);
+    await vi.waitFor(() => expect(peak()).toBe("2 B/s"));
+    old.resolve([[600, 0]]);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(peak()).toBe("2 B/s");
+    setOnline(true);
+    expect(peak()).toBe("2 B/s");
+    await vi.waitFor(() => expect(series()).toEqual([]));
+    expect(peak()).toBe("–");
+    expect(mock.history).toHaveBeenCalledTimes(4);
+  } finally {
+    old.resolve([]);
+    current.resolve([]);
+    dispose();
+    host.remove();
+    mock.history.mockReset();
     vi.restoreAllMocks();
   }
 });

@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { expect, it, vi } from "vitest";
 import { activityExpanded, engine, type AppSample } from "../lib/engine";
+import * as path from "../lib/path";
 import * as format from "../lib/format";
 import { invoke } from "../lib/host";
 import { setRateUnits } from "../lib/settings";
@@ -68,6 +69,37 @@ it("skips unchanged compact rows without hiding changes, unit switches or immedi
     host.remove();
     setRateUnits("bytes");
     localStorage.removeItem("settings.rateUnits");
+    vi.restoreAllMocks();
+  }
+});
+
+it("reuses unchanged name order but breaks ties in the latest stream order", () => {
+  const sample = (app: string, connections: number, name: string | null = null): AppSample => ({
+    app, name, connections, online: true, rate_sent: 0, rate_recv: 0,
+    total: { sent: 0, recv: 0 }, hosts: [], processes: [],
+  });
+  const initial = () => [sample("/z", 1), sample("/a", 2)];
+  const [apps, setApps] = createSignal(initial());
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  const names = vi.spyOn(path, "fileName");
+  const host = document.createElement("div");
+  const dispose = render(Activity, host);
+  const rows = () => Array.from(host.querySelectorAll<HTMLTableRowElement>(".app-row"));
+  try {
+    setApps(initial());
+    expect(rows().map((r) => r.cells[6].textContent)).toEqual(["2", "1"]);
+    names.mockClear();
+    setApps(initial());
+    expect(names).not.toHaveBeenCalled();
+
+    // The old permutation would put /a first. Both names now collate
+    // equally, so the stream's /z must come first, with its fresh data.
+    setApps([sample("/z", 3, "same"), sample("/a", 4, "same")]);
+    expect(rows().map((r) => r.cells[6].textContent)).toEqual(["3", "4"]);
+    setApps([sample("/a", 5, "same"), sample("/z", 6, "same")]);
+    expect(rows().map((r) => r.cells[6].textContent)).toEqual(["5", "6"]);
+  } finally {
+    dispose();
     vi.restoreAllMocks();
   }
 });

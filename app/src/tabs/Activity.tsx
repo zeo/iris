@@ -91,6 +91,10 @@ export function Activity() {
   });
   onCleanup(() => setActivityExpanded(false));
 
+  // Keep only indices into the unfiltered stream, not labels or samples.
+  // If rates shuffled the input, use last tick's permutation as a sort
+  // hint, breaking collation ties in the current stream's order.
+  let slots: Uint32Array | undefined;
   const rows = createMemo<ActivityRow[]>((previous) => {
     const needle = q().trim().toLowerCase();
     const f = filter();
@@ -107,10 +111,24 @@ export function Activity() {
       filtered.push(s);
       if (!hasSummary && !s.rate_recv && !s.rate_sent && !s.processes.length) hasSummary = true;
     }
-    if (so === "name") {
-      const entries = filtered.map((sample) => ({ sample, text: label(sample) }));
-      entries.sort((a, b) => (a.text === b.text ? 0 : compareName(a.text, b.text)));
-      for (let i = 0; i < entries.length; i++) filtered[i] = entries[i].sample;
+    const track = so === "name" && hasSummary && !needle && f === "all" && previous.length === filtered.length;
+    if (!track || slots?.length !== filtered.length) slots = undefined;
+    if (slots && slots.every((index, i) =>
+      source[index].app === previous[i].app && source[index].name === previous[i].name
+    )) {
+      for (let i = 0; i < slots.length; i++) filtered[i] = source[slots[i]];
+    } else if (so === "name") {
+      const entries = filtered.map((_, i) => {
+        const index = slots?.[i] ?? i;
+        const sample = filtered[index];
+        return { sample, text: label(sample), index };
+      });
+      entries.sort((a, b) => (a.text === b.text ? 0 : compareName(a.text, b.text)) || a.index - b.index);
+      if (track) slots ??= new Uint32Array(filtered.length);
+      for (let i = 0; i < entries.length; i++) {
+        filtered[i] = entries[i].sample;
+        if (slots) slots[i] = entries[i].index;
+      }
     } else {
       filtered.sort((a, b) => {
         switch (so) {

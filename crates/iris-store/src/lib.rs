@@ -696,11 +696,89 @@ impl Store {
 
     /// per-app usage aggregated into the requested granularity over a window
     pub fn query_usage(&self, q: &UsageQuery) -> Vec<UsageBucket> {
-        let width = q.granularity.width_ms().max(1) as i64;
+        // Bound both the response and the in-progress rollup.
+        const MAX_ROWS: usize = 200_000;
+        self.read_usage(q, MAX_ROWS).unwrap_or_default()
+    }
+
+    fn read_usage(&self, q: &UsageQuery, limit: usize) -> Option<Vec<UsageBucket>> {
+        use std::collections::BTreeMap;
+
+        // Walk usage_bucket (or the app's primary-key range) in time order.
+        // Sorting every raw minute by path and derived interval in SQLite
+        // otherwise spills weeks of history to a temporary file.
         let from = q.from_ms as i64;
         let to = q.to_ms as i64;
+        let width = q.granularity.width_ms() as i64;
+        let sql = if q.app.is_some() {
+            "SELECT path, bucket, sent, recv FROM usage
+             WHERE bucket >= ?1 AND bucket < ?2 AND path = ?3 ORDER BY bucket"
+        } else {
+            "SELECT path, bucket, sent, recv FROM usage
+             WHERE bucket >= ?1 AND bucket < ?2 ORDER BY bucket"
+        };
+        let mut stmt = self.conn.prepare(sql).ok()?;
+        let mut rows = match &q.app {
+            Some(app) => stmt.query(params![from, to, app.as_str()]),
+            None => stmt.query(params![from, to]),
+        }
+        .ok()?;
 
         let mut out = Vec::new();
+        let mut sums = BTreeMap::<String, (i64, i64)>::new();
+        let mut start = from / width * width;
+        let mut first = from;
+        let flush = |bucket: i64, sums: &mut BTreeMap<String, (i64, i64)>, out: &mut Vec<UsageBucket>| {
+            out.extend(
+                std::mem::take(sums).into_iter().map(|(path, (sent, recv))| UsageBucket {
+                    app: AppId(path),
+                    bucket_start_ms: bucket as u64,
+                    bytes: iris_core::ByteCounts { sent: sent as u64, recv: recv as u64 },
+                }),
+            );
+        };
+
+        while let Some(row) = rows.next().ok()? {
+            if out.len() + sums.len() == limit {
+                // SQL still evaluates sums beyond LIMIT (including overflow)
+                // and breaks ties within the cutoff bucket. Keep the original
+                // grouped query for this case, on the same read snapshot.
+                drop(sums);
+                let remaining = (limit - out.len()) as i64;
+                out.extend(self.query_usage_tail(q, first, remaining).ok()?);
+                return Some(out);
+            }
+            let at: i64 = row.get(1).ok()?;
+            let bucket = at / width * width;
+            if bucket != start {
+                flush(start, &mut sums, &mut out);
+                start = bucket;
+                first = at;
+            }
+            let path = row.get_ref(0).ok()?.as_str().ok()?;
+            let sent: i64 = row.get(2).ok()?;
+            let recv: i64 = row.get(3).ok()?;
+            if let Some((up, down)) = sums.get_mut(path) {
+                // SQL SUM on integer rows fails the entire query on overflow.
+                *up = up.checked_add(sent)?;
+                *down = down.checked_add(recv)?;
+            } else {
+                sums.insert(path.to_owned(), (sent, recv));
+            }
+        }
+        flush(start, &mut sums, &mut out);
+        Some(out)
+    }
+
+    fn query_usage_tail(
+        &self,
+        q: &UsageQuery,
+        from: i64,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<UsageBucket>> {
+        let width = q.granularity.width_ms() as i64;
+        let to = q.to_ms as i64;
+
         let run =
             |sql: &str, extra: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<Vec<UsageBucket>> {
                 let mut stmt = self.conn.prepare(sql)?;
@@ -721,28 +799,21 @@ impl Store {
                 rows.collect()
             };
 
-        // cap the number of returned rows so a wide query cannot dump the whole
-        // history into memory / the pipe at once
-        const MAX_ROWS: i64 = 200_000;
-        let result = if let Some(app) = &q.app {
+        if let Some(app) = &q.app {
             run(
                 "SELECT path, (bucket / ?1) * ?1 AS b, SUM(sent), SUM(recv)
                  FROM usage WHERE bucket >= ?2 AND bucket < ?3 AND path = ?4
                  GROUP BY path, b ORDER BY b LIMIT ?5",
-                params![width, from, to, app.as_str(), MAX_ROWS],
+                params![width, from, to, app.as_str(), limit],
             )
         } else {
             run(
                 "SELECT path, (bucket / ?1) * ?1 AS b, SUM(sent), SUM(recv)
                  FROM usage WHERE bucket >= ?2 AND bucket < ?3
                  GROUP BY path, b ORDER BY b LIMIT ?4",
-                params![width, from, to, MAX_ROWS],
+                params![width, from, to, limit],
             )
-        };
-        if let Ok(rows) = result {
-            out = rows;
         }
-        out
     }
 
     /// bytes sent and received over a window by one app, or by every app
@@ -1463,6 +1534,54 @@ mod tests {
         assert_eq!(unanswered, 500);
         let oldest_left: i64 = s.conn.query_row("SELECT MIN(id) FROM alerts", [], |r| r.get(0)).unwrap();
         assert_eq!(oldest_left, first.id + 1);
+    }
+
+    #[test]
+    fn history_rolls_up_partial_windows_in_time_then_path_order() {
+        let s = Store::open_in_memory().unwrap();
+        let minute = Granularity::Minute.width_ms();
+        let hour = Granularity::Hour.width_ms();
+        s.add_usage("earlier", 0, 100, 100);
+        s.add_usage("z", minute, 2, 1);
+        s.add_usage("a", minute * 2, 4, 3);
+        s.add_usage("z", minute * 3, 5, 6);
+        s.add_usage("a", hour, 7, 8);
+        s.add_usage("later", hour + minute, 100, 100);
+        let mut query = UsageQuery {
+            app: None,
+            from_ms: 1,
+            to_ms: hour + minute,
+            granularity: Granularity::Hour,
+        };
+        let row = |path: &str, bucket_start_ms, sent, recv| UsageBucket {
+            app: AppId(path.into()),
+            bucket_start_ms,
+            bytes: iris_core::ByteCounts { sent, recv },
+        };
+        let expected = vec![row("a", 0, 4, 3), row("z", 0, 7, 7), row("a", hour, 7, 8)];
+        assert_eq!(s.query_usage(&query), expected);
+        for limit in 1..=expected.len() {
+            assert_eq!(s.read_usage(&query, limit).unwrap(), expected[..limit]);
+        }
+        query.app = Some(AppId("a".into()));
+        assert_eq!(s.query_usage(&query), [row("a", 0, 4, 3), row("a", hour, 7, 8)]);
+    }
+
+    #[test]
+    fn history_overflow_still_fails_the_query_even_past_the_row_limit() {
+        let s = Store::open_in_memory().unwrap();
+        let hour = Granularity::Hour.width_ms();
+        let query = UsageQuery {
+            app: None,
+            from_ms: 0,
+            to_ms: hour * 3,
+            granularity: Granularity::Hour,
+        };
+        s.add_usage("a", 0, 1, 0);
+        s.add_usage("b", hour, 0, i64::MAX as u64);
+        s.add_usage("b", hour + 60_000, 0, 1);
+        assert!(s.query_usage(&query).is_empty());
+        assert!(s.read_usage(&query, 1).is_none());
     }
 
     #[test]

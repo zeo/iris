@@ -5,6 +5,7 @@
 
 use iris_core::{AlertKind, AppId, Granularity, HostUsage, NetworkIdentity, StatsTick, WatchReason};
 use iris_store::Store;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// a minute has to move at least this much before it can count as a spike
@@ -95,7 +96,10 @@ impl Watcher {
         let minute = Granularity::Minute.bucket_start(tick.at_ms);
         for app in &tick.apps {
             let bytes = app.rate_sent.saturating_add(app.rate_recv);
-            let state = self.spikes.entry(app.app.0.clone()).or_default();
+            let state = match self.spikes.get_mut(app.app.as_str()) {
+                Some(state) => state,
+                None => self.spikes.entry(app.app.0.clone()).or_default(),
+            };
             if state.minute != minute {
                 if let Some(message) = judge_minute(state, tick.at_ms, &app.app) {
                     alerts.push(AlertKind::Watch {
@@ -116,16 +120,21 @@ impl Watcher {
             let Some(domain) = registrable(&row.host) else {
                 continue;
             };
-            let known = self.domains.entry(row.app.0.clone()).or_insert_with(|| {
-                store
-                    .hosts_for(&row.app)
-                    .iter()
-                    .filter_map(|host| registrable(host))
-                    .collect()
-            });
-            if !known.insert(domain.clone()) {
+            let known = match self.domains.get_mut(row.app.as_str()) {
+                Some(known) => known,
+                None => self.domains.entry(row.app.0.clone()).or_insert_with(|| {
+                    store
+                        .hosts_for(&row.app)
+                        .iter()
+                        .filter_map(|host| registrable(host))
+                        .map(Cow::into_owned)
+                        .collect()
+                }),
+            };
+            if known.contains(domain.as_ref()) {
                 continue;
             }
+            known.insert(domain.as_ref().to_owned());
             let established = store
                 .first_seen(row.app.as_str())
                 .is_some_and(|first| now.saturating_sub(first) >= NEW_HOST_LEARNING_MS);
@@ -208,17 +217,29 @@ fn judge_minute(state: &mut Spike, now: u64, app: &AppId) -> Option<String> {
 
 /// the part of a hostname an owner registers, roughly: `cdn.example.com` is
 /// `example.com`, `a.b.co.uk` is `b.co.uk`. addresses have none
-fn registrable(host: &str) -> Option<String> {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
+fn registrable(host: &str) -> Option<Cow<'_, str>> {
+    let host = host.trim_end_matches('.');
+    let mut labels = host.rsplit('.');
+    let last = labels.next()?;
+    let second = labels.next()?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let keep = match labels.as_slice() {
-        [.., second, last] if last.len() == 2 && second.len() <= 3 && labels.len() >= 3 => 3,
-        _ => 2,
-    };
-    Some(labels[labels.len().saturating_sub(keep)..].join("."))
+
+    // Only the last two or three labels matter. A slice preserves separators
+    // and lets already-lowercase names hit the cache without allocating.
+    let mut len = last.len() + 1 + second.len();
+    if last.len() == 2 && second.len() <= 3 {
+        if let Some(third) = labels.next() {
+            len += third.len() + 1;
+        }
+    }
+    let domain = &host[host.len() - len..];
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(domain.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(domain))
+    }
 }
 
 fn gateway(network: &NetworkIdentity, store: &Store, alerts: &mut Vec<AlertKind>) {
@@ -319,7 +340,51 @@ mod tests {
     }
 
     #[test]
+    fn known_domains_survive_case_and_cache_reload_without_spending_the_budget() {
+        let mut store = Store::open_in_memory().unwrap();
+        let app = AppId::from_path("c:/apps/fixture.exe");
+        store.ensure_app(app.as_str(), None, 0);
+        let row = |host: &str| HostUsage {
+            app: app.clone(),
+            host: host.into(),
+            bytes: ByteCounts { sent: 1, recv: 1 },
+        };
+        let now = NEW_HOST_LEARNING_MS + 1;
+        store.record_host_usage(now - 1, &[row("cdn.Existing.Co.UK.")]);
+        let mut watcher = Watcher::default();
+        for n in 0..2 {
+            watcher.domains.clear();
+            let at = now + n * 1000;
+            let known = [row("api.existing.co.uk"), row("::FFFF:192.0.2.1")];
+            assert!(watcher
+                .observe(&tick(at, 0), &known, None, &store)
+                .is_empty());
+        }
+        let fresh = [
+            row("one.example"),
+            row("CDN.ONE.EXAMPLE."),
+            row("two.example"),
+            row("three.example"),
+        ];
+        assert_eq!(
+            watcher
+                .observe(&tick(now + 2_000, 0), &fresh, None, &store)
+                .len(),
+            3
+        );
+        assert!(watcher
+            .observe(&tick(now + 3_000, 0), &fresh, None, &store)
+            .is_empty());
+    }
+
+    #[test]
     fn registrable_domains() {
+        assert!(matches!(
+            registrable("CDN.example.com."),
+            Some(Cow::Borrowed("example.com"))
+        ));
+        assert_eq!(registrable("a.Σ.CO.UK...").as_deref(), Some("Σ.co.uk"));
+        assert_eq!(registrable("1.2.3.4..."), None);
         assert_eq!(registrable("cdn.Example.com.").as_deref(), Some("example.com"));
         assert_eq!(registrable("a.b.co.uk").as_deref(), Some("b.co.uk"));
         assert_eq!(registrable("example.com").as_deref(), Some("example.com"));

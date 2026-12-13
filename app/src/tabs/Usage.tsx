@@ -18,11 +18,6 @@ function csvCell(v: string | number): string {
 const SPANS = ["day", "week", "month"] as const;
 type Span = (typeof SPANS)[number];
 
-interface UsageBucket {
-  app: string;
-  bucket_start_ms: number;
-  bytes: { sent: number; recv: number };
-}
 interface AppTotal {
   app: string;
   sent: number;
@@ -60,29 +55,18 @@ export function Usage() {
   const [totals] = createResource(
     () => ({ span: span(), online: engine.online() }),
     async ({ span: s }): Promise<AppTotal[] | null> => {
-    const from = since(s);
-    const now = Date.now();
-    let buckets: UsageBucket[] = [];
-    try {
-      buckets = await invoke<UsageBucket[]>("get_usage", {
-        fromMs: from,
-        toMs: now,
-        granularity: "day",
-      });
-    } catch {
-      // Keep errors in the resource so a late failure from an older request
-      // can't replace the current period's empty state.
-      return null;
-    }
-    const map = new Map<string, AppTotal>();
-    for (const b of buckets) {
-      const e = map.get(b.app) ?? { app: b.app, sent: 0, recv: 0 };
-      e.sent += b.bytes.sent;
-      e.recv += b.bytes.recv;
-      map.set(b.app, e);
-    }
-    return [...map.values()].sort((a, b) => b.sent + b.recv - (a.sent + a.recv));
-  });
+      try {
+        const rows = await invoke<AppTotal[]>("get_usage_totals", {
+          fromMs: since(s),
+          toMs: Date.now(),
+        });
+        return rows.sort((a, b) => b.sent + b.recv - (a.sent + a.recv));
+      } catch {
+        // A late failure must not replace the current period's empty state.
+        return null;
+      }
+    },
+  );
 
   const [byAdapter] = createResource(
     () => ({ span: span(), online: engine.online() }),

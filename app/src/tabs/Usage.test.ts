@@ -10,7 +10,7 @@ vi.mock("../lib/host", () => ({
 }));
 
 const bytes = { sent: 5, recv: 10 };
-const bucket = (app: string) => ({ app, bytes, bucket_start_ms: 0 });
+const total = (app: string) => ({ app, ...bytes });
 const root = document.createElement("div");
 let dispose: () => void;
 
@@ -31,7 +31,7 @@ describe("Usage selection", () => {
     const week = Promise.withResolvers<unknown[]>();
     let day = true;
     vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "get_usage") return day ? [bucket("/old")] : week.promise;
+      if (command === "get_usage_totals") return day ? [total("/old")] : week.promise;
       if (command === "get_adapter_usage") {
         return day ? [{ kind: "wifi", bytes }] : week.promise.then(() => []);
       }
@@ -49,7 +49,7 @@ describe("Usage selection", () => {
     exportButton.click();
     expect(invoke).not.toHaveBeenCalledWith("save_download", expect.anything());
 
-    week.resolve([bucket("/new")]);
+    week.resolve([total("/new")]);
     await vi.waitFor(() => expect(exportButton.disabled).toBe(false));
     exportButton.click();
     expect(invoke).toHaveBeenCalledWith("save_download", {
@@ -58,9 +58,33 @@ describe("Usage selection", () => {
     });
   });
 
+  it("exports the exact sorted paths, preserving first-seen order for ties", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return [
+        { app: "/z,one", sent: 5, recv: 1 },
+        { app: "/a", sent: 2, recv: 4 },
+        { app: "/top", sent: 10, recv: 7 },
+      ];
+      return [];
+    });
+    mount();
+    const button = root.querySelector<HTMLButtonElement>(".actions .btn")!;
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+    expect(invoke).toHaveBeenCalledWith("save_download", {
+      name: "iris-usage-day.csv",
+      contents: [
+        "app,path,sent_bytes,recv_bytes,total_bytes",
+        "top,/top,10,7,17",
+        '"z,one","/z,one",5,1,6',
+        "a,/a,2,4,6",
+      ].join("\n"),
+    });
+  });
+
   it("reports a failed request for the selected period rather than an empty history", async () => {
     vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "get_usage") throw new Error("offline");
+      if (command === "get_usage_totals") throw new Error("offline");
       return [];
     });
     mount();
@@ -72,7 +96,7 @@ describe("Usage selection", () => {
     const day = Promise.withResolvers<never>();
     let first = true;
     vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "get_usage" && first) {
+      if (command === "get_usage_totals" && first) {
         first = false;
         return day.promise;
       }
@@ -90,7 +114,7 @@ describe("Usage selection", () => {
   it("does not reuse the previous app's hosts while expanding another app", async () => {
     const next = Promise.withResolvers<unknown[]>();
     vi.mocked(invoke).mockImplementation(async (command, args) => {
-      if (command === "get_usage") return [bucket("/a"), bucket("/b")];
+      if (command === "get_usage_totals") return [total("/a"), total("/b")];
       if (command === "get_host_usage") {
         return (args as { path: string }).path === "/a"
           ? [{ app: "/a", host: "first.test", bytes }]

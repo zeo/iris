@@ -411,6 +411,50 @@ pub async fn get_graph_usage(
     get_usage(from_ms, to_ms, granularity).await.map(graph_buckets)
 }
 
+/// One row per app for the Usage view and its CSV export.
+#[derive(Default, Serialize)]
+pub struct AppUsageTotal {
+    app: String,
+    sent: f64,
+    recv: f64,
+}
+
+fn usage_totals(rows: Vec<UsageBucket>) -> Vec<AppUsageTotal> {
+    // A single UTC day normally arrives in strict path order. If so,
+    // every app is unique and no index or extra copy of the paths is needed.
+    if rows.windows(2).all(|pair| pair[0].app.as_str() < pair[1].app.as_str()) {
+        return rows
+            .into_iter()
+            .map(|row| AppUsageTotal {
+                app: row.app.0,
+                sent: row.bytes.sent as f64,
+                recv: row.bytes.recv as f64,
+            })
+            .collect();
+    }
+    // Keep first-seen order for ties in the view's stable sort. Move each
+    // distinct path into its slot after summing instead of cloning it.
+    let mut slots = HashMap::new();
+    let mut totals = Vec::new();
+    for row in rows {
+        let slot = *slots.entry(row.app).or_insert_with(|| {
+            totals.push(AppUsageTotal::default());
+            totals.len() - 1
+        });
+        // Preserve the per-row Number rounding of the old JS accumulator.
+        totals[slot].sent += row.bytes.sent as f64;
+        totals[slot].recv += row.bytes.recv as f64;
+    }
+    for (app, slot) in slots {
+        totals[slot].app = app.0;
+    }
+    totals
+}
+
+pub async fn get_usage_totals(from_ms: f64, to_ms: f64) -> Result<Vec<AppUsageTotal>, String> {
+    get_usage(from_ms, to_ms, "day".into()).await.map(usage_totals)
+}
+
 /// one row of the per-adapter breakdown handed to the webview
 #[derive(Serialize, Clone)]
 pub struct AdapterUsageRow {
@@ -822,7 +866,7 @@ fn set_status(app: &AppHandle, online: bool, version: Option<String>, mismatch: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_and_compact, clear_last_tick, graph_buckets, take_last_tick};
+    use super::{cache_and_compact, clear_last_tick, graph_buckets, take_last_tick, usage_totals};
     use iris_core::{AppId, AppSample, ByteCounts, FirewallMode, ProcSample, StatsTick};
 
     #[test]
@@ -844,6 +888,32 @@ mod tests {
             row("b", large + 1, 9, u64::MAX),
         ]);
         assert_eq!(points, [[large as f64, 3.0], [19.0, 18.0], [9.0, 2.0 * u64::MAX as f64]]);
+    }
+
+    #[test]
+    fn usage_totals_preserve_exact_paths_first_seen_order_and_number_rounding() {
+        let row = |app: &str, bucket_start_ms, sent, recv| iris_core::UsageBucket {
+            app: AppId(app.into()),
+            bucket_start_ms,
+            bytes: ByteCounts { sent, recv },
+        };
+        let large = 1u64 << 53;
+        assert!(usage_totals(Vec::new()).is_empty());
+        let day = usage_totals(vec![row("a", 0, 8, 2), row("b", 0, 4, 17)]);
+        assert_eq!((day.len(), day[1].app.as_str(), day[1].sent, day[1].recv), (2, "b", 4.0, 17.0));
+        let totals = usage_totals(vec![
+            row("z", 0, 3, 5),
+            row("a", 0, 8, 2),
+            row("A", 0, large, u64::MAX),
+            row("z", 86_400_000, 2, 0),
+            row("A", 86_400_000, 1, u64::MAX),
+            row("A", 172_800_000, 1, 0),
+        ]);
+        let rows: Vec<_> = totals.iter().map(|t| (t.app.as_str(), t.sent, t.recv)).collect();
+        assert_eq!(
+            rows,
+            [("z", 5.0, 5.0), ("a", 8.0, 2.0), ("A", large as f64, 2.0 * u64::MAX as f64)]
+        );
     }
 
     #[test]

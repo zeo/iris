@@ -318,6 +318,36 @@ impl Pending {
     }
 }
 
+/// Only stream consumers need a broadcast cursor. Leaving a receiver
+/// unpolled would retain up to a full ring of ticks for an idle panel.
+#[derive(Default)]
+struct PluginFeed {
+    ticks: bool,
+    alerts: bool,
+    events: Option<tokio::sync::broadcast::Receiver<Arc<ServerMessage>>>,
+}
+
+impl PluginFeed {
+    fn replace(&mut self, engine: &Engine, granted: &[String], streams: &[StreamKind]) {
+        self.ticks = streams.contains(&StreamKind::Ticks)
+            && granted.iter().any(|cap| cap == "observe:ticks");
+        self.alerts = streams.contains(&StreamKind::Alerts)
+            && granted.iter().any(|cap| cap == "observe:alerts");
+        if !self.ticks && !self.alerts {
+            self.events = None;
+        } else if self.events.is_none() {
+            self.events = Some(engine.subscribe());
+        }
+    }
+
+    async fn recv(&mut self) -> Result<Arc<ServerMessage>, RecvError> {
+        match &mut self.events {
+            Some(events) => events.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// the running host: owns the runtimes and serves the plugin pipe
 pub struct Supervisor {
     runtimes: Vec<Arc<PluginRuntime>>,
@@ -608,8 +638,7 @@ impl Supervisor {
         mut recv: transport::RecvHalf,
         mut send: transport::SendHalf,
     ) -> anyhow::Result<()> {
-        let mut events = self.engine.subscribe();
-        let mut streams: Vec<StreamKind> = Vec::new();
+        let mut feed = PluginFeed::default();
         let mut next_req: u64 = 1;
         let mut pending: HashMap<u64, Pending> = HashMap::new();
         let mut output_rate = OutputRate::new();
@@ -617,65 +646,64 @@ impl Supervisor {
         reap_pending.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            select! {
-                request = req_rx.recv() => {
-                    let Some(request) = request else { break };
-                    if pending.len() >= MAX_PENDING_REQUESTS {
-                        continue;
-                    }
-                    let req = next_req;
-                    next_req += 1;
-                    let frame = match request {
-                        ProxyRequest::Enrich { target, reply } => {
-                            if !granted.iter().any(|cap| cap == enrich_cap(&target)) {
-                                continue;
-                            }
-                            pending.insert(req, Pending::Enrich {
-                                reply,
-                                since: Instant::now(),
-                            });
-                            HostMessage::EnrichRequest { req, target }
+            // Keep a partial frame across ticks, request writes and sweeps.
+            // Dropping read_exact mid-frame would lose already-read bytes.
+            let frame = transport::read_frame_limited::<_, PluginMessage>(&mut recv, 1024 * 1024);
+            tokio::pin!(frame);
+            let incoming = loop {
+                select! {
+                    request = req_rx.recv() => {
+                        let Some(request) = request else { return Ok(()) };
+                        if pending.len() >= MAX_PENDING_REQUESTS {
+                            continue;
                         }
-                        ProxyRequest::Panel { reply } => {
-                            if !granted.iter().any(|cap| cap == "ui:panel") {
-                                continue;
+                        let req = next_req;
+                        next_req += 1;
+                        let frame = match request {
+                            ProxyRequest::Enrich { target, reply } => {
+                                if !granted.iter().any(|cap| cap == enrich_cap(&target)) {
+                                    continue;
+                                }
+                                pending.insert(req, Pending::Enrich {
+                                    reply,
+                                    since: Instant::now(),
+                                });
+                                HostMessage::EnrichRequest { req, target }
                             }
-                            pending.insert(req, Pending::Panel {
-                                reply,
-                                since: Instant::now(),
-                            });
-                            HostMessage::PanelRequest { req }
+                            ProxyRequest::Panel { reply } => {
+                                if !granted.iter().any(|cap| cap == "ui:panel") {
+                                    continue;
+                                }
+                                pending.insert(req, Pending::Panel {
+                                    reply,
+                                    since: Instant::now(),
+                                });
+                                HostMessage::PanelRequest { req }
+                            }
+                        };
+                        tokio::time::timeout(
+                            PLUGIN_IO_TIMEOUT,
+                            transport::write_frame(&mut send, &frame),
+                        )
+                        .await
+                        .map_err(|_| anyhow::anyhow!("plugin request write timed out"))??;
+                    }
+                    incoming = &mut frame => break incoming?,
+                    event = feed.recv() => {
+                        match event {
+                            Ok(msg) => self.forward_event(&mut send, &feed, msg).await?,
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => return Ok(()),
                         }
-                    };
-                    tokio::time::timeout(
-                        PLUGIN_IO_TIMEOUT,
-                        transport::write_frame(&mut send, &frame),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("plugin request write timed out"))??;
-                }
-                frame = transport::read_frame_limited::<_, PluginMessage>(&mut recv, 1024 * 1024) => {
-                    let Some(msg) = frame? else { break };
-                    self.on_plugin_message(
-                        rt,
-                        granted,
-                        msg,
-                        &mut streams,
-                        &mut pending,
-                        &mut output_rate,
-                    ).await?;
-                }
-                event = events.recv() => {
-                    match event {
-                        Ok(msg) => self.forward_event(&mut send, &streams, msg).await?,
-                        Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
+                    }
+                    _ = reap_pending.tick(), if !pending.is_empty() => {
+                        pending.retain(|_, request| !request.expired());
                     }
                 }
-                _ = reap_pending.tick() => {
-                    pending.retain(|_, request| !request.expired());
-                }
-            }
+            };
+            let Some(msg) = incoming else { break };
+            self.on_plugin_message(rt, granted, msg, &mut feed, &mut pending, &mut output_rate)
+                .await?;
         }
         Ok(())
     }
@@ -685,7 +713,7 @@ impl Supervisor {
         rt: &Arc<PluginRuntime>,
         granted: &[String],
         msg: PluginMessage,
-        streams: &mut Vec<StreamKind>,
+        feed: &mut PluginFeed,
         pending: &mut HashMap<u64, Pending>,
         output_rate: &mut OutputRate,
     ) -> anyhow::Result<()> {
@@ -754,18 +782,7 @@ impl Supervisor {
                     }
                 }
             }
-            PluginMessage::Subscribe { streams: requested } => {
-                streams.clear();
-                for s in requested {
-                    let cap = match s {
-                        StreamKind::Ticks => "observe:ticks",
-                        StreamKind::Alerts => "observe:alerts",
-                    };
-                    if granted.iter().any(|granted| granted == cap) {
-                        streams.push(s);
-                    }
-                }
-            }
+            PluginMessage::Subscribe { streams } => feed.replace(&self.engine, granted, &streams),
             PluginMessage::Pong { .. } | PluginMessage::Register { .. } => {}
         }
         Ok(())
@@ -774,18 +791,15 @@ impl Supervisor {
     async fn forward_event(
         &self,
         send: &mut transport::SendHalf,
-        streams: &[StreamKind],
+        feed: &PluginFeed,
         msg: Arc<ServerMessage>,
     ) -> anyhow::Result<()> {
         // Filter before taking ownership. The last reader can move the payload
         // into the plugin envelope instead of copying every process and socket.
-        let kind = match msg.as_ref() {
-            ServerMessage::Tick(_) => StreamKind::Ticks,
-            ServerMessage::Alert(_) => StreamKind::Alerts,
+        match msg.as_ref() {
+            ServerMessage::Tick(_) if feed.ticks => {}
+            ServerMessage::Alert(_) if feed.alerts => {}
             _ => return Ok(()),
-        };
-        if !streams.contains(&kind) {
-            return Ok(());
         }
         let event = match Arc::unwrap_or_clone(msg) {
             ServerMessage::Tick(tick) => PluginEvent::Tick(tick),
@@ -808,6 +822,36 @@ mod tests {
     use crate::plugins::manifest::Manifest;
     use iris_core::{Annotation, Severity, TargetKind};
     use iris_store::PluginGrant;
+
+    #[test]
+    fn only_granted_streams_hold_a_broadcast_cursor() {
+        use super::{Engine, PluginFeed, ServerMessage, StreamKind};
+
+        let engine = Engine::new();
+        let mut feed = PluginFeed::default();
+        let grant = ["observe:ticks".to_string()];
+        let both = [StreamKind::Ticks, StreamKind::Alerts];
+        assert!(feed.events.is_none());
+        feed.replace(&engine, &grant, &[StreamKind::Alerts]);
+        assert!(feed.events.is_none());
+
+        feed.replace(&engine, &grant, &both);
+        assert!(feed.ticks && !feed.alerts);
+        engine.publish(ServerMessage::CaptureDegraded { degraded: true });
+        feed.replace(&engine, &grant, &both);
+        let queued = feed.events.as_mut().unwrap().try_recv().unwrap();
+        assert!(matches!(queued.as_ref(), ServerMessage::CaptureDegraded { degraded: true }));
+
+        feed.replace(&engine, &grant, &[]);
+        assert!(feed.events.is_none());
+        engine.publish(ServerMessage::CaptureDegraded { degraded: false });
+        feed.replace(&engine, &["observe:alerts".into()], &both);
+        assert!(!feed.ticks && feed.alerts);
+        assert!(matches!(
+            feed.events.as_mut().unwrap().try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
 
     #[test]
     fn bounds_plugin_annotations() {

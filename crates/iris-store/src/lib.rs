@@ -396,73 +396,94 @@ impl Store {
     }
 
     fn record_tick_transaction(&mut self, tick: &StatsTick) -> rusqlite::Result<Vec<AppId>> {
-        let transaction = self.conn.transaction()?;
+        // A quiet tick can still contain idle adapters and offline processes
+        // in their grace period. None of those rows touch the database.
+        let mut adapters = tick
+            .adapters
+            .iter()
+            .filter(|a| a.rate_sent != 0 || a.rate_recv != 0)
+            .peekable();
+        let mut traffic = tick
+            .apps
+            .iter()
+            .filter(|a| a.rate_sent != 0 || a.rate_recv != 0)
+            .peekable();
+        let mut online = tick.apps.iter().filter(|a| a.online).peekable();
+        if adapters.peek().is_none() && traffic.peek().is_none() && online.peek().is_none() {
+            return Ok(Vec::new());
+        }
+
+        // A tick with only online apps may read before its first write.
+        // Reserve the writer up front rather than upgrading a WAL snapshot.
+        let transaction = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let bucket = Granularity::Minute.bucket_start(tick.at_ms) as i64;
 
-        {
+        if adapters.peek().is_some() {
             let mut statement = transaction.prepare_cached(
                 "INSERT INTO adapter_usage(kind, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(kind, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4",
             )?;
-            for adapter in &tick.adapters {
-                if adapter.rate_sent != 0 || adapter.rate_recv != 0 {
-                    statement.execute(params![
-                        adapter.kind.as_str(),
-                        bucket,
-                        adapter.rate_sent as i64,
-                        adapter.rate_recv as i64
-                    ])?;
-                }
+            for adapter in adapters {
+                statement.execute(params![
+                    adapter.kind.as_str(),
+                    bucket,
+                    adapter.rate_sent as i64,
+                    adapter.rate_recv as i64
+                ])?;
             }
         }
 
-        {
+        if traffic.peek().is_some() {
             let mut statement = transaction.prepare_cached(
                 "INSERT INTO usage(path, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(path, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4",
             )?;
-            for app in &tick.apps {
-                if app.rate_sent != 0 || app.rate_recv != 0 {
-                    statement.execute(params![
-                        app.app.as_str(),
-                        bucket,
-                        app.rate_sent as i64,
-                        app.rate_recv as i64
-                    ])?;
-                }
+            for app in traffic {
+                statement.execute(params![
+                    app.app.as_str(),
+                    bucket,
+                    app.rate_sent as i64,
+                    app.rate_recv as i64
+                ])?;
             }
         }
 
         let mut fresh = Vec::new();
-        let stale_before = tick.at_ms.saturating_sub(LAST_SEEN_WRITE_INTERVAL_MS) as i64;
-        {
+        if online.peek().is_some() {
+            let stale_before = tick.at_ms.saturating_sub(LAST_SEEN_WRITE_INTERVAL_MS) as i64;
+            // Most online apps are unchanged for 59 of every 60 ticks. One
+            // indexed read avoids trying two writes for each of those apps.
+            let mut lookup = transaction.prepare_cached(
+                "SELECT last_seen, name IS ?2 FROM apps WHERE path = ?1",
+            )?;
             let mut insert = transaction.prepare_cached(
                 "INSERT OR IGNORE INTO apps(path, first_seen, name, last_seen)
                  VALUES (?1, ?2, ?3, ?2)",
             )?;
             let mut refresh = transaction.prepare_cached(
-                "UPDATE apps SET
-                     last_seen = CASE WHEN last_seen <= ?4 THEN ?3 ELSE last_seen END,
-                     name = COALESCE(?2, name)
-                 WHERE path = ?1 AND (
-                     last_seen <= ?4 OR (?2 IS NOT NULL AND name IS NOT ?2)
-                 )",
+                "UPDATE apps SET last_seen = ?3, name = COALESCE(?2, name) WHERE path = ?1",
             )?;
-            for app in tick.apps.iter().filter(|app| app.online) {
-                let inserted = insert.execute(params![
-                    app.app.as_str(),
-                    tick.at_ms as i64,
-                    app.name.as_deref()
-                ])?;
-                if inserted > 0 {
+            for app in online {
+                let path = app.app.as_str();
+                let name = app.name.as_deref();
+                let known = lookup
+                    .query_row(params![path, name], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                    })
+                    .optional()?;
+                if let Some((last_seen, same_name)) = known {
+                    let seen = if last_seen <= stale_before {
+                        tick.at_ms as i64
+                    } else if name.is_some() && !same_name {
+                        last_seen
+                    } else {
+                        continue;
+                    };
+                    refresh.execute(params![path, name, seen])?;
+                } else if insert.execute(params![path, tick.at_ms as i64, name])? > 0 {
                     fresh.push(app.app.clone());
-                } else {
-                    refresh.execute(params![
-                        app.app.as_str(),
-                        app.name.as_deref(),
-                        tick.at_ms as i64,
-                        stale_before
-                    ])?;
                 }
             }
         }
@@ -1593,6 +1614,57 @@ mod tests {
             Vec::new(),
         ));
         assert_eq!(s.list_apps()[0].last_seen, 61_000);
+    }
+
+    #[test]
+    fn idle_ticks_preserve_grace_rows_first_seen_and_inventory_changes() {
+        let mut s = Store::open_in_memory().unwrap();
+        let path = "c:/idle.exe";
+        let online = |at, name| tick(at, vec![app(path, name, true, 0, 0)], vec![]);
+        let quiet = tick(
+            1_000,
+            vec![app(path, None, false, 0, 0)],
+            vec![adapter(AdapterKind::Wifi, 0, 0)],
+        );
+        assert!(s.record_tick(&quiet).is_empty());
+        assert!(s.list_apps().is_empty());
+        assert!(s.usage_totals(0, 60_000).is_empty());
+        assert!(s.adapter_usage_totals(0, 60_000).is_empty());
+
+        let first = online(2_000, Some("One"));
+        assert_eq!(s.record_tick(&first), [AppId::from_path(path)]);
+        assert!(s.record_tick(&first).is_empty());
+        assert!(s.record_tick(&online(3_000, None)).is_empty());
+        assert_eq!(s.list_apps()[0].name.as_deref(), Some("One"));
+        assert!(s.forget_app(path));
+        assert_eq!(s.record_tick(&online(4_000, None)), [AppId::from_path(path)]);
+        assert!(s.record_tick(&online(5_000, Some("Two"))).is_empty());
+        assert_eq!(s.list_apps()[0].name.as_deref(), Some("Two"));
+        assert_eq!(s.list_apps()[0].last_seen, 4_000);
+    }
+
+    #[test]
+    fn an_inventory_failure_rolls_back_traffic_and_first_seen_together() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_app BEFORE INSERT ON apps
+                 WHEN NEW.path = 'c:/reject.exe'
+                 BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+            )
+            .unwrap();
+        let data = tick(
+            1_000,
+            vec![
+                app("c:/first.exe", None, true, 10, 20),
+                app("c:/reject.exe", None, true, 0, 0),
+            ],
+            vec![adapter(AdapterKind::Wifi, 10, 20)],
+        );
+        assert!(s.record_tick(&data).is_empty());
+        assert!(s.usage_totals(0, 60_000).is_empty());
+        assert!(s.adapter_usage_totals(0, 60_000).is_empty());
+        assert!(s.list_apps().is_empty());
     }
 
     #[test]

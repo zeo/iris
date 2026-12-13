@@ -97,7 +97,12 @@ it("keeps live Graph slots while updating ranks, adapter labels, rates and icons
     tick([], []);
     expect(rows()).toHaveLength(0);
     expect(tile()).toBeNull();
-    expect(host.textContent).toContain("no traffic right now");
+    const idle = host.querySelector(".top-apps .picker-empty");
+    expect(idle?.textContent).toBe("no traffic right now");
+    tick([app("/idle", 0, 0)], [wifi]);
+    expect(host.querySelector(".top-apps .picker-empty")).toBe(idle);
+    tick([], []);
+    expect(host.querySelector(".top-apps .picker-empty")).toBe(idle);
   } finally {
     dispose();
   }

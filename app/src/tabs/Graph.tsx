@@ -8,6 +8,7 @@ import { fileName } from "../lib/path";
 
 const RANGES = ["5m", "1h", "24h", "7d"] as const;
 type GraphRange = (typeof RANGES)[number];
+const NO_CONSUMERS = [] as const;
 
 // One pair of byte totals per occupied time bucket, oldest first.
 type GraphBucket = [sent: number, recv: number];
@@ -77,6 +78,8 @@ export function Graph() {
       }
       if (rank < limit) ranked[rank] = app;
     }
+    // Keep the existing fallback mounted while every app is idle.
+    if (!ranked.length) return NO_CONSUMERS;
     return ranked.map((a) => ({
       app: a.app,
       name: a.name ?? fileName(a.app),

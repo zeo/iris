@@ -963,36 +963,40 @@ impl Store {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map([], |r| {
-            let id: i64 = r.get(0)?;
-            let at_ms: i64 = r.get(1)?;
-            let kind_json: String = r.get(2)?;
-            let acknowledged: i64 = r.get(3)?;
-            Ok((id, at_ms, kind_json, acknowledged))
-        });
-        let mut out = Vec::new();
-        if let Ok(rows) = rows {
-            for row in rows.flatten() {
-                if let Ok(kind) = serde_json::from_str::<AlertKind>(&row.2) {
-                    if promptable_only
-                        && !matches!(
-                            kind,
-                            AlertKind::NewApp {
-                                remote: Some(_),
-                                direction: Some(_),
-                                ..
-                            }
-                        )
-                    {
-                        continue;
+        let Ok(mut rows) = stmt.query([]) else {
+            return Vec::new();
+        };
+        // Parse the JSON while SQLite still owns the text. A malformed row
+        // is skipped without losing the other entries in this page.
+        let read = |r: &rusqlite::Row<'_>| -> Option<Alert> {
+            let id = r.get(0).ok()?;
+            let at_ms: i64 = r.get(1).ok()?;
+            let json = r.get_ref(2).ok()?.as_str().ok()?;
+            let acknowledged: i64 = r.get(3).ok()?;
+            let kind = serde_json::from_str::<AlertKind>(json).ok()?;
+            if promptable_only
+                && !matches!(
+                    kind,
+                    AlertKind::NewApp {
+                        remote: Some(_),
+                        direction: Some(_),
+                        ..
                     }
-                    out.push(Alert {
-                        id: row.0,
-                        at_ms: row.1 as u64,
-                        kind,
-                        acknowledged: row.3 != 0,
-                    });
-                }
+                )
+            {
+                return None;
+            }
+            Some(Alert {
+                id,
+                at_ms: at_ms as u64,
+                kind,
+                acknowledged: acknowledged != 0,
+            })
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let Some(alert) = read(row) {
+                out.push(alert);
             }
         }
         out
@@ -1921,6 +1925,48 @@ mod tests {
         s.ack_alert(a.id);
         assert_eq!(s.list_alerts(true).len(), 0);
         assert_eq!(s.list_alerts(false).len(), 1);
+    }
+
+    #[test]
+    fn alert_reads_skip_bad_rows_without_changing_order_or_prompt_selection() {
+        let s = Store::open_in_memory().unwrap();
+        let oldest = s.insert_alert(
+            &AlertKind::Plugin {
+                source: "fixture".into(),
+                message: "first".into(),
+            },
+            1,
+        );
+        s.conn
+            .execute_batch(
+                r#"INSERT INTO alerts(at_ms, kind, acknowledged) VALUES
+                    (2, '{"kind":"new_app",broken', 0),
+                    (3, CAST('{"kind":"new_app","app":"blob"}' AS BLOB), 0),
+                    (4, CAST(X'FFFE' AS TEXT), 0),
+                    (5, '{"kind":"new_app","app":"legacy"}', 1);"#,
+            )
+            .unwrap();
+        let newest = s.insert_alert(
+            &AlertKind::NewApp {
+                app: AppId("fixture".into()),
+                remote: Some(iris_core::Endpoint {
+                    addr: "192.0.2.1".parse().unwrap(),
+                    port: 443,
+                    protocol: iris_core::Protocol::Tcp,
+                }),
+                direction: Some(iris_core::Direction::Outbound),
+            },
+            6,
+        );
+
+        let all = s.list_alerts(false);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], newest);
+        assert_eq!(all[1].at_ms, 5);
+        assert!(all[1].acknowledged);
+        assert_eq!(all[2], oldest);
+        assert_eq!(s.list_alerts(true), [newest.clone(), oldest]);
+        assert_eq!(s.list_prompt_alerts(), [newest]);
     }
 
     #[test]

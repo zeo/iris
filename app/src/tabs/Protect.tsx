@@ -395,17 +395,22 @@ export function Protect() {
     setSortDirection(next === "app" ? "asc" : "desc");
   };
 
-  const candidates = createMemo(() => {
-    // a narrowed rule can sit beside an app's whole-app rule, so every live app
-    // stays pickable for one
-    if (narrowed() || action() === "limit") return engine.apps();
-    const covered = new Set(
-      rules()
-        .filter((stored) => stored.rule.direction === direction() && coversWholeApp(stored.rule))
-        .map((stored) => pathKey(stored.rule.app)),
-    );
-    return engine.apps().filter((sample) => !covered.has(pathKey(sample.app)));
+  const coveredPaths = createMemo(() => {
+    // Drop the picker index while closed. Narrowed rules and speed limits
+    // can sit beside a whole-app rule, so they don't need exclusions.
+    if (!adding() || narrowed() || action() === "limit") return;
+    const paths = new Set<string>();
+    const dir = direction();
+    for (const { rule } of rules()) {
+      if (rule.direction === dir && coversWholeApp(rule)) paths.add(pathKey(rule.app));
+    }
+    return paths;
   });
+  const candidates = () => {
+    const covered = coveredPaths();
+    const apps = engine.apps();
+    return covered?.size ? apps.filter((sample) => !covered.has(pathKey(sample.app))) : apps;
+  };
 
   const blockedCount = () =>
     new Set(

@@ -140,6 +140,19 @@ mod tests {
     }
 
     #[test]
+    fn watch_alert_preserves_the_existing_binary_layout() {
+        let kind = AlertKind::Watch {
+            reason: iris_core::WatchReason::Quota,
+            app: None,
+            message: "limit".into(),
+        };
+        // Watch and Quota are variants 3 and 4 in the existing protocol.
+        let bytes = bincode::serialize(&(3_u32, 4_u32, None::<AppId>, "limit")).unwrap();
+        assert_eq!(bincode::serialize(&kind).unwrap(), bytes);
+        assert_eq!(bincode::deserialize::<AlertKind>(&bytes).unwrap(), kind);
+    }
+
+    #[test]
     fn tick_carries_the_firewall_mode_through_a_binary_frame() {
         use iris_core::{FirewallMode, StatsTick};
         let msg = ServerMessage::Tick(StatsTick {

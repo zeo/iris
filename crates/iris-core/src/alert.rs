@@ -42,8 +42,11 @@ pub enum WatchReason {
     CapsPaused,
 }
 
+// Derive both wire formats directly against AlertKind. Serde's remote
+// helpers borrow the alert when writing and construct it directly when
+// reading, without cloning paths and messages into a second enum.
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(remote = "AlertKind", tag = "kind", rename_all = "snake_case")]
 enum HumanAlertKind {
     NewApp {
         app: AppId,
@@ -69,6 +72,7 @@ enum HumanAlertKind {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(remote = "AlertKind")]
 enum BinaryAlertKind {
     NewApp {
         app: AppId,
@@ -91,42 +95,15 @@ enum BinaryAlertKind {
     },
 }
 
-macro_rules! convert_alert_kind {
-    ($value:expr, $target:ident) => {
-        match $value {
-            AlertKind::NewApp {
-                app,
-                remote,
-                direction,
-            } => $target::NewApp {
-                app,
-                remote,
-                direction,
-            },
-            AlertKind::Blocked { app, remote } => $target::Blocked { app, remote },
-            AlertKind::Plugin { source, message } => $target::Plugin { source, message },
-            AlertKind::Watch {
-                reason,
-                app,
-                message,
-            } => $target::Watch {
-                reason,
-                app,
-                message,
-            },
-        }
-    };
-}
-
 impl Serialize for AlertKind {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         if serializer.is_human_readable() {
-            convert_alert_kind!(self.clone(), HumanAlertKind).serialize(serializer)
+            HumanAlertKind::serialize(self, serializer)
         } else {
-            convert_alert_kind!(self.clone(), BinaryAlertKind).serialize(serializer)
+            BinaryAlertKind::serialize(self, serializer)
         }
     }
 }
@@ -137,53 +114,9 @@ impl<'de> Deserialize<'de> for AlertKind {
         D: Deserializer<'de>,
     {
         if deserializer.is_human_readable() {
-            Ok(match HumanAlertKind::deserialize(deserializer)? {
-                HumanAlertKind::NewApp {
-                    app,
-                    remote,
-                    direction,
-                } => AlertKind::NewApp {
-                    app,
-                    remote,
-                    direction,
-                },
-                HumanAlertKind::Blocked { app, remote } => AlertKind::Blocked { app, remote },
-                HumanAlertKind::Plugin { source, message } => AlertKind::Plugin { source, message },
-                HumanAlertKind::Watch {
-                    reason,
-                    app,
-                    message,
-                } => AlertKind::Watch {
-                    reason,
-                    app,
-                    message,
-                },
-            })
+            HumanAlertKind::deserialize(deserializer)
         } else {
-            Ok(match BinaryAlertKind::deserialize(deserializer)? {
-                BinaryAlertKind::NewApp {
-                    app,
-                    remote,
-                    direction,
-                } => AlertKind::NewApp {
-                    app,
-                    remote,
-                    direction,
-                },
-                BinaryAlertKind::Blocked { app, remote } => AlertKind::Blocked { app, remote },
-                BinaryAlertKind::Plugin { source, message } => {
-                    AlertKind::Plugin { source, message }
-                }
-                BinaryAlertKind::Watch {
-                    reason,
-                    app,
-                    message,
-                } => AlertKind::Watch {
-                    reason,
-                    app,
-                    message,
-                },
-            })
+            BinaryAlertKind::deserialize(deserializer)
         }
     }
 }
@@ -210,4 +143,32 @@ pub struct Alert {
     pub at_ms: u64,
     pub kind: AlertKind,
     pub acknowledged: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_alerts_keep_their_kind_prefix_and_legacy_defaults() {
+        // Retention and prompt selection match the leading kind field in SQL.
+        for (legacy, expected) in [
+            (
+                r#"{"kind":"new_app","app":"sample"}"#,
+                r#"{"kind":"new_app","app":"sample","remote":null,"direction":null}"#,
+            ),
+            (
+                r#"{"kind":"watch","reason":"quota","message":"limit"}"#,
+                r#"{"kind":"watch","reason":"quota","app":null,"message":"limit"}"#,
+            ),
+            (
+                r#"{"source":"fixture","message":"🔔\n","kind":"plugin"}"#,
+                r#"{"kind":"plugin","source":"fixture","message":"🔔\n"}"#,
+            ),
+        ] {
+            let alert: AlertKind = serde_json::from_str(legacy).unwrap();
+            assert_eq!(serde_json::to_string(&alert).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<AlertKind>(expected).unwrap(), alert);
+        }
+    }
 }

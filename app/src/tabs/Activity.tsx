@@ -15,7 +15,22 @@ const compareName =
     ? new Intl.Collator().compare
     : (a: string, b: string) => a.localeCompare(b);
 
-function label(s: AppSample): string {
+// This view never needs the host rollup. Retaining an idle row must not
+// also keep a previous tick's full list of hostnames alive.
+type ActivityRow = Omit<AppSample, "hosts">;
+
+function summaryRow(row: ActivityRow, old?: ActivityRow): ActivityRow {
+  if (row.rate_sent || row.rate_recv || row.processes.length) return row;
+  const { app, name, rate_sent, rate_recv, total, connections, online, processes } = row;
+  if (
+    old && old.app === app && old.name === name && old.online === online &&
+    old.rate_sent === rate_sent && old.rate_recv === rate_recv && !old.processes.length &&
+    old.connections === connections && old.total.sent === total.sent && old.total.recv === total.recv
+  ) return old;
+  return { app, name, rate_sent, rate_recv, total, connections, online, processes };
+}
+
+function label(s: ActivityRow): string {
   return s.name ?? fileName(s.app);
 }
 function connLabel(c: Conn): string {
@@ -51,7 +66,7 @@ export function Activity() {
       n.has(pid) ? n.delete(pid) : n.add(pid);
       return n;
     });
-  const toggleBlock = async (sample: AppSample) => {
+  const toggleBlock = async (sample: ActivityRow) => {
     if (pendingRules().has(sample.app)) return;
     const blocked = isBlocked(sample.app);
     setPendingRules((paths) => new Set(paths).add(sample.app));
@@ -76,12 +91,13 @@ export function Activity() {
   });
   onCleanup(() => setActivityExpanded(false));
 
-  const rows = createMemo(() => {
+  const rows = createMemo<ActivityRow[]>((previous) => {
     const needle = q().trim().toLowerCase();
     const f = filter();
     const so = sort();
     const source = engine.apps();
-    const filtered: AppSample[] = [];
+    const filtered: ActivityRow[] = [];
+    let hasSummary = false;
     for (const s of source) {
       if (f === "online" && !s.online) continue;
       if (f === "offline" && s.online) continue;
@@ -89,22 +105,30 @@ export function Activity() {
         continue;
       }
       filtered.push(s);
+      if (!hasSummary && !s.rate_recv && !s.rate_sent && !s.processes.length) hasSummary = true;
     }
     if (so === "name") {
       const entries = filtered.map((sample) => ({ sample, text: label(sample) }));
       entries.sort((a, b) => (a.text === b.text ? 0 : compareName(a.text, b.text)));
-      return entries.map((entry) => entry.sample);
+      for (let i = 0; i < entries.length; i++) filtered[i] = entries[i].sample;
+    } else {
+      filtered.sort((a, b) => {
+        switch (so) {
+          case "down": return b.rate_recv - a.rate_recv;
+          case "up": return b.rate_sent - a.rate_sent;
+          case "conns": return b.connections - a.connections;
+          default: return b.rate_recv + b.rate_sent - (a.rate_recv + a.rate_sent);
+        }
+      });
     }
-    filtered.sort((a, b) => {
-      switch (so) {
-        case "down": return b.rate_recv - a.rate_recv;
-        case "up": return b.rate_sent - a.rate_sent;
-        case "conns": return b.connections - a.connections;
-        default: return b.rate_recv + b.rate_sent - (a.rate_recv + a.rate_sent);
-      }
-    });
-    return filtered;
-  });
+    if (!hasSummary) return filtered;
+    let unchanged = previous.length === filtered.length;
+    for (let i = 0; i < filtered.length; i++) {
+      filtered[i] = summaryRow(filtered[i], previous[i]);
+      if (filtered[i] !== previous[i]) unchanged = false;
+    }
+    return unchanged ? previous : filtered;
+  }, []);
 
   const summary = createMemo(() => {
     let online = 0;

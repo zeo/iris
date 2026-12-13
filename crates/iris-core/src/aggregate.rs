@@ -184,19 +184,24 @@ impl Aggregator {
             accum.window = ByteCounts::default();
         }
 
-        let remotes = self
-            .remotes
-            .drain()
-            .flat_map(|(path, by_remote)| {
-                by_remote.into_iter().map(move |((remote, local_port), bytes)| RemoteBytes {
-                    path: path.clone(),
+        // Each (address, port) produces one row. Size the output before
+        // draining so it never needs to grow while holding the monitor lock.
+        let count = self.remotes.values().map(HashMap::len).sum();
+        let mut remotes = Vec::with_capacity(count);
+        for (mut path, by_remote) in self.remotes.drain() {
+            let mut rows = by_remote.into_iter();
+            while let Some(((remote, local_port), bytes)) = rows.next() {
+                // The last row can take the map key. A single remote needs no clone.
+                let path = if rows.len() == 0 { std::mem::take(&mut path) } else { path.clone() };
+                remotes.push(RemoteBytes {
+                    path,
                     remote,
                     local_port,
                     bytes,
                     rate: ByteCounts { sent: per_sec(bytes.sent), recv: per_sec(bytes.recv) },
-                })
-            })
-            .collect();
+                });
+            }
+        }
 
         self.window_start = now;
         Flushed {
@@ -265,6 +270,36 @@ mod tests {
         assert_eq!(remotes[0].bytes, ByteCounts { sent: 10, recv: 0 });
         assert_eq!(remotes[1].path, "c:/y.exe");
         assert_eq!(remotes[1].bytes, ByteCounts { sent: 0, recv: 7 });
+    }
+
+    #[test]
+    fn flush_sizes_remote_rows_for_distinct_keys_and_reuses_each_path() {
+        let start = Instant::now();
+        let mut agg = Aggregator::new(start);
+        let remote: IpAddr = "2001:db8::1".parse().unwrap();
+        for port in 5000..5003 {
+            agg.record_remote("multi.exe", remote, port, 1, 2);
+            agg.record_remote("multi.exe", remote, port, 3, 5);
+        }
+        agg.record_remote("single.exe", remote, 5000, 8, 13);
+        agg.record_remote("other.exe", remote, 5000, 21, 34);
+        let keys: Vec<_> = agg.remotes.keys().map(|path| path.as_ptr()).collect();
+
+        let rows = agg.flush(at(start, 500)).remotes;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.capacity(), rows.len());
+        for key in keys {
+            assert!(rows.iter().any(|row| row.path.as_ptr() == key));
+        }
+        let mut multi: Vec<_> = rows.iter().filter(|row| row.path == "multi.exe").collect();
+        multi.sort_by_key(|row| row.local_port);
+        assert_eq!(multi.len(), 3);
+        for (port, row) in (5000..5003).zip(multi) {
+            assert_eq!(row.local_port, port);
+            assert_eq!(row.bytes, ByteCounts { sent: 4, recv: 7 });
+            assert_eq!(row.rate, ByteCounts { sent: 8, recv: 14 });
+        }
+        assert!(agg.flush(at(start, 1000)).remotes.is_empty());
     }
 
     #[test]

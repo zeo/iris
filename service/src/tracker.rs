@@ -121,6 +121,37 @@ impl Tracker {
         current
     }
 
+    /// Apply rates to the tick's owned sockets before building the host and
+    /// app summaries, so the rate index can be freed first.
+    fn apply_rates(sockets: &mut Snapshot<&str>, remotes: &[iris_core::RemoteBytes]) {
+        if remotes.is_empty() || sockets.is_empty() {
+            return;
+        }
+
+        // For a few active rows, scan backwards instead of hashing every
+        // open socket. Both paths use the last rate for an address and port.
+        let rates = (remotes.len() > 4).then(|| {
+            remotes
+                .iter()
+                .map(|r| ((r.remote, r.local_port), r.rate))
+                .collect::<HashMap<_, _>>()
+        });
+        for conn in sockets.values_mut().flat_map(|(_, conns)| conns) {
+            let rate = if let Some(index) = &rates {
+                index.get(&(conn.remote.addr, conn.local_port)).copied()
+            } else {
+                remotes
+                    .iter()
+                    .rfind(|r| r.local_port == conn.local_port && r.remote == conn.remote.addr)
+                    .map(|r| r.rate)
+            };
+            if let Some(rate) = rate {
+                conn.rate_sent = rate.sent;
+                conn.rate_recv = rate.recv;
+            }
+        }
+    }
+
     pub fn tick(&mut self, now: u64) -> StatsTick {
         // service to pid bindings are stable, so re-enumerate them only every
         // tenth tick (~10s) rather than on every sample
@@ -149,6 +180,8 @@ impl Tracker {
             remotes,
         } = lock_agg(&self.agg).flush(std::time::Instant::now());
 
+        Self::apply_rates(&mut conns_by_pid, &remotes);
+
         // Open sockets can linger for many ticks without transferring a byte.
         // Only a remote usage record needs the IP-to-host lookup.
         let names: HashMap<std::net::IpAddr, &str> = if remotes.is_empty() {
@@ -168,12 +201,6 @@ impl Tracker {
                 labels.collect()
             }
         };
-        // a local port belongs to one socket, so with the remote it names one
-        // connection
-        let conn_rates: HashMap<(std::net::IpAddr, u16), ByteCounts> = remotes
-            .iter()
-            .map(|remote| ((remote.remote, remote.local_port), remote.rate))
-            .collect();
         let mut by_host: HashMap<(String, String), ByteCounts> = HashMap::new();
         for remote in remotes {
             let host = names
@@ -184,6 +211,8 @@ impl Tracker {
                 .or_default()
                 .add(remote.bytes);
         }
+        // The name index can contain a row per socket. Release it before building app rows.
+        drop(names);
         self.host_usage = by_host
             .into_iter()
             .map(|((app, host), bytes)| HostUsage { app: AppId(app), host, bytes })
@@ -195,18 +224,10 @@ impl Tracker {
         for ps in pid_samples {
             // The aggregator emits each PID once. History has its own copy;
             // this tick can take its vector instead of cloning every hostname.
-            let mut conns = conns_by_pid
+            let conns = conns_by_pid
                 .remove(&ps.pid)
                 .map(|(_, conns)| conns)
                 .unwrap_or_default();
-            if !conn_rates.is_empty() {
-                for conn in &mut conns {
-                    if let Some(rate) = conn_rates.get(&(conn.remote.addr, conn.local_port)) {
-                        conn.rate_sent = rate.sent;
-                        conn.rate_recv = rate.recv;
-                    }
-                }
-            }
             let active = !conns.is_empty() || ps.rate_sent > 0 || ps.rate_recv > 0;
 
             if active {
@@ -247,6 +268,8 @@ impl Tracker {
             acc.procs.push(proc);
         }
 
+        // The emptied PID map still owns its buckets.
+        drop(conns_by_pid);
         if !expired.is_empty() {
             let mut a = lock_agg(&self.agg);
             for pid in &expired {
@@ -332,6 +355,39 @@ struct AppAcc {
 mod tests {
     use super::*;
     use iris_core::{ConnState, Direction, Endpoint, Protocol};
+
+    #[test]
+    fn socket_rates_use_the_last_address_and_local_port_match() {
+        let addr = "192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        let socket = |addr, local_port| Conn {
+            remote: Endpoint { addr, port: 443, protocol: Protocol::Tcp },
+            host: None,
+            local_port,
+            direction: Direction::Outbound,
+            state: ConnState::Active,
+            rate_sent: 11,
+            rate_recv: 13,
+        };
+        // Exercise both the small scan and indexed lookup on the same keys.
+        for count in [0, 1, 4, 5] {
+            let conns = vec![socket(addr, 51000), socket(other, 51000), socket(addr, 51001)];
+            let mut sockets = Snapshot::from([(7, ("fixture", conns))]);
+            let rows: Vec<_> = (0..count)
+                .map(|i| iris_core::RemoteBytes {
+                    path: format!("app-{i}"),
+                    remote: addr,
+                    local_port: 51000,
+                    bytes: ByteCounts::default(),
+                    rate: ByteCounts { sent: i + 1, recv: i + 2 },
+                })
+                .collect();
+            Tracker::apply_rates(&mut sockets, &rows);
+            let actual: Vec<_> = sockets[&7].1.iter().map(|c| (c.rate_sent, c.rate_recv)).collect();
+            let matched = if count == 0 { (11, 13) } else { (count, count + 1) };
+            assert_eq!(actual, [matched, (11, 13), (11, 13)]);
+        }
+    }
 
     #[test]
     fn graced_sockets_borrow_the_last_image_and_expire_with_it() {

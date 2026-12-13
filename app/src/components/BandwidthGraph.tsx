@@ -1,4 +1,5 @@
 import { createEffect, onCleanup, onMount } from "solid-js";
+import { syncCanvasSize } from "../lib/canvas";
 
 // a sample the graph plots: sent/received bytes-per-second at a moment. the ring
 // is filled by the live stream once the engine is running; until then the scope
@@ -29,10 +30,7 @@ export function BandwidthGraph(props: {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-        canvas.width = w * dpr;
-        canvas.height = h * dpr;
-      }
+      syncCanvasSize(canvas, w, h, dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 

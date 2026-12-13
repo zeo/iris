@@ -1,4 +1,5 @@
 import { createEffect, onCleanup, onMount } from "solid-js";
+import { syncCanvasSize } from "../lib/canvas";
 import type { Sample } from "./BandwidthGraph";
 
 function css(el: HTMLElement, name: string): string {
@@ -46,13 +47,7 @@ export function Sparkline(props: { data?: () => Sample[]; theme?: string }) {
       }
       const w = cachedW;
       const h = cachedH;
-      // match integer canvas backing dimensions so fractional dpr does not reallocate every tick
-      const pw = Math.trunc(w * cachedDpr);
-      const ph = Math.trunc(h * cachedDpr);
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
+      syncCanvasSize(canvas, w, h, cachedDpr);
       ctx.setTransform(cachedDpr, 0, 0, cachedDpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 

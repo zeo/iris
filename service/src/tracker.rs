@@ -7,6 +7,7 @@
 use iris_core::{
     Aggregator, AppId, AppSample, ByteCounts, Conn, FirewallMode, Flushed, HostUsage, ProcSample, StatsTick,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -142,12 +143,17 @@ impl Tracker {
             remotes,
         } = lock_agg(&self.agg).flush(std::time::Instant::now());
 
-        // name each remote by the hostname its connection resolved, when it did
-        let names: HashMap<std::net::IpAddr, &str> = conns_by_pid
-            .values()
-            .flat_map(|(_, conns)| conns)
-            .filter_map(|conn| Some((conn.remote.addr, conn.host.as_deref()?)))
-            .collect();
+        // Open sockets can linger for many ticks without transferring a byte.
+        // Only a remote usage record needs the IP-to-host lookup.
+        let names: HashMap<std::net::IpAddr, &str> = if remotes.is_empty() {
+            HashMap::new()
+        } else {
+            conns_by_pid
+                .values()
+                .flat_map(|(_, conns)| conns)
+                .filter_map(|conn| Some((conn.remote.addr, conn.host.as_deref()?)))
+                .collect()
+        };
         // a local port belongs to one socket, so with the remote it names one
         // connection
         let conn_rates: HashMap<(std::net::IpAddr, u16), ByteCounts> = remotes
@@ -238,17 +244,21 @@ impl Tracker {
             .map(|(path, acc)| {
                 let mut procs = acc.procs;
                 procs.sort_by_key(|p| std::cmp::Reverse(p.rate_sent + p.rate_recv));
-                let hosts = procs
-                    .iter()
-                    .flat_map(|process| &process.conns)
-                    .map(|conn| {
+                // Sort borrowed hostnames first. Only the distinct names in
+                // the application summary need a second owned string.
+                let mut names = Vec::with_capacity(acc.connections as usize);
+                for conn in procs.iter().flat_map(|process| &process.conns) {
+                    names.push(
                         conn.host
-                            .clone()
-                            .unwrap_or_else(|| conn.remote.addr.to_string())
-                    })
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                            .as_deref()
+                            .map_or_else(|| Cow::Owned(conn.remote.addr.to_string()), Cow::Borrowed),
+                    );
+                }
+                names.sort_unstable();
+                names.dedup();
+                // Do not retain a slot per socket in the published snapshot.
+                let mut hosts = Vec::with_capacity(names.len());
+                hosts.extend(names.into_iter().map(Cow::into_owned));
                 AppSample {
                     app: AppId::from_path(&path),
                     name: acc.name,
@@ -343,5 +353,51 @@ mod tests {
         assert!(!expired.apps[0].online);
         let gone = tracker.tick_from_snapshot(12 + CONN_GRACE_MS + GRACE_MS, Snapshot::new());
         assert!(gone.apps.is_empty());
+    }
+
+    #[test]
+    fn host_summaries_deduplicate_across_processes_and_skip_idle_usage() {
+        let agg = Arc::new(Mutex::new(Aggregator::new(std::time::Instant::now())));
+        #[cfg(has_platform)]
+        let mut tracker = Tracker::new(agg.clone(), crate::platform::new_map());
+        #[cfg(not(has_platform))]
+        let mut tracker = Tracker::new(agg.clone());
+
+        let conn = |last: u8, host: Option<&str>| Conn {
+            remote: Endpoint {
+                addr: std::net::Ipv4Addr::new(192, 0, 2, last).into(),
+                port: 443,
+                protocol: Protocol::Tcp,
+            },
+            host: host.map(str::to_owned),
+            local_port: 51000 + last as u16,
+            direction: Direction::Outbound,
+            state: ConnState::Active,
+            rate_sent: 0,
+            rate_recv: 0,
+        };
+        let mut sockets = vec![conn(1, None), conn(2, Some("192.0.2.1")), conn(3, Some("Z.example"))];
+        sockets.extend((4..64).map(|i| conn(i, Some("a.example"))));
+        let snapshot = Snapshot::from([
+            (7, ("fixture".to_owned(), sockets)),
+            (8, ("fixture".to_owned(), vec![conn(64, Some("a.example"))])),
+        ]);
+        let addr = snapshot[&8].1[0].remote.addr;
+        lock_agg(&agg).record_remote("fixture", addr, 51064, 13, 17);
+        let busy = tracker.tick_from_snapshot(0, snapshot);
+        let usage = tracker.take_host_usage();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].host, "a.example");
+        assert_eq!(usage[0].bytes, ByteCounts { sent: 13, recv: 17 });
+
+        let idle = tracker.tick_from_snapshot(1_000, Snapshot::new());
+        assert!(tracker.take_host_usage().is_empty());
+        for tick in [busy, idle] {
+            let app = &tick.apps[0];
+            assert_eq!(app.connections, 64);
+            assert_eq!(app.processes.len(), 2);
+            assert_eq!(app.hosts, ["192.0.2.1", "Z.example", "a.example"]);
+            assert_eq!(app.hosts.capacity(), app.hosts.len());
+        }
     }
 }

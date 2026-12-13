@@ -18,7 +18,14 @@ const GRACE_MS: u64 = 20_000;
 const CONN_GRACE_MS: u64 = 4_000;
 
 type ConnKey = (std::net::IpAddr, u16, u16);
-type Snapshot = HashMap<u32, (String, Vec<Conn>)>;
+type Snapshot<P = String> = HashMap<u32, (P, Vec<Conn>)>;
+
+#[derive(Default)]
+struct PidHistory {
+    // Graced sockets keep the last known image until the final socket expires.
+    path: String,
+    sockets: HashMap<ConnKey, (Conn, u64)>,
+}
 
 /// lock the shared aggregator, recovering the guard if the ETW callback thread
 /// panicked while holding it. the accumulator is just byte counters, so a
@@ -40,9 +47,7 @@ pub struct Tracker {
     /// when each idle process went offline; absent while active. keyed by PID.
     offline_since: HashMap<u32, u64>,
     /// recently-seen connections per PID, held briefly past their last sighting
-    conn_history: HashMap<u32, HashMap<ConnKey, (Conn, u64)>>,
-    /// last known image path per PID, so graced connections keep their app
-    pid_path: HashMap<u32, String>,
+    conn_history: HashMap<u32, PidHistory>,
     /// the last tick's traffic split by app and remote host, taken by the store
     host_usage: Vec<HostUsage>,
 }
@@ -57,7 +62,6 @@ impl Tracker {
             ticks: 0,
             offline_since: HashMap::new(),
             conn_history: HashMap::new(),
-            pid_path: HashMap::new(),
             host_usage: Vec::new(),
         }
     }
@@ -69,7 +73,6 @@ impl Tracker {
             ticks: 0,
             offline_since: HashMap::new(),
             conn_history: HashMap::new(),
-            pid_path: HashMap::new(),
             host_usage: Vec::new(),
         }
     }
@@ -87,32 +90,35 @@ impl Tracker {
 
     /// current connections per PID, each held for a short grace past its last
     /// sighting so the UI list stays stable instead of flickering every tick
-    fn connections(&mut self, now: u64, fresh: Snapshot) -> Snapshot {
+    fn connections(
+        history: &mut HashMap<u32, PidHistory>,
+        now: u64,
+        fresh: Snapshot,
+    ) -> Snapshot<&str> {
         for (pid, (path, conns)) in fresh {
-            self.pid_path.insert(pid, path);
-            let hist = self.conn_history.entry(pid).or_default();
+            let hist = history.entry(pid).or_default();
+            hist.path = path;
             for c in conns {
                 let key = (c.remote.addr, c.remote.port, c.local_port);
-                hist.insert(key, (c, now));
+                hist.sockets.insert(key, (c, now));
             }
         }
-        // age out stale connections and empty pids
-        for hist in self.conn_history.values_mut() {
-            hist.retain(|_, (_, seen)| now.saturating_sub(*seen) <= CONN_GRACE_MS);
-        }
-        self.conn_history.retain(|_, h| !h.is_empty());
-        self.pid_path
-            .retain(|pid, _| self.conn_history.contains_key(pid));
+        history.retain(|_, hist| {
+            hist.sockets
+                .retain(|_, (_, seen)| now.saturating_sub(*seen) <= CONN_GRACE_MS);
+            !hist.sockets.is_empty()
+        });
 
-        self.conn_history
-            .iter()
-            .filter_map(|(pid, hist)| {
-                let path = self.pid_path.get(pid)?.clone();
-                let mut conns: Vec<Conn> = hist.values().map(|(c, _)| c.clone()).collect();
-                conns.sort_by_key(|c| c.remote.port);
-                Some((*pid, (path, conns)))
-            })
-            .collect()
+        // The aggregator only borrows the path for this tick. Keep incremental
+        // insertion: reserving up front can change which name wins for an IP
+        // that appears under multiple PIDs.
+        let mut current = HashMap::new();
+        for (&pid, hist) in history.iter() {
+            let mut conns: Vec<Conn> = hist.sockets.values().map(|(c, _)| c.clone()).collect();
+            conns.sort_by_key(|c| c.remote.port);
+            current.insert(pid, (hist.path.as_str(), conns));
+        }
+        current
     }
 
     pub fn tick(&mut self, now: u64) -> StatsTick {
@@ -129,7 +135,7 @@ impl Tracker {
     }
 
     fn tick_from_snapshot(&mut self, now: u64, fresh: Snapshot) -> StatsTick {
-        let mut conns_by_pid = self.connections(now, fresh);
+        let mut conns_by_pid = Self::connections(&mut self.conn_history, now, fresh);
 
         {
             let mut a = lock_agg(&self.agg);
@@ -326,6 +332,41 @@ struct AppAcc {
 mod tests {
     use super::*;
     use iris_core::{ConnState, Direction, Endpoint, Protocol};
+
+    #[test]
+    fn graced_sockets_borrow_the_last_image_and_expire_with_it() {
+        let path = "C:/Program Files/Fixture.exe".to_owned();
+        let image = path.as_ptr();
+        let socket = |port, host: &str| Conn {
+            remote: Endpoint {
+                addr: "192.0.2.1".parse().unwrap(),
+                port,
+                protocol: Protocol::Tcp,
+            },
+            host: Some(host.to_owned()),
+            local_port: 51000,
+            direction: Direction::Outbound,
+            state: ConnState::Active,
+            rate_sent: 0,
+            rate_recv: 0,
+        };
+        let sockets = vec![socket(443, "first"), socket(80, "other"), socket(443, "last")];
+        let mut history = HashMap::new();
+        let fresh = Snapshot::from([(7, (path, sockets))]);
+        let current = Tracker::connections(&mut history, 0, fresh);
+        assert_eq!(current[&7].0.as_ptr(), image);
+
+        let retained = Tracker::connections(&mut history, CONN_GRACE_MS, Snapshot::new());
+        let (path, conns) = &retained[&7];
+        assert_eq!(path.as_ptr(), image);
+        assert_eq!(conns.len(), 2);
+        assert_eq!(conns[0].host.as_deref(), Some("other"));
+        assert_eq!(conns[1].host.as_deref(), Some("last"));
+
+        let gone = Tracker::connections(&mut history, CONN_GRACE_MS + 1, Snapshot::new());
+        assert!(gone.is_empty());
+        assert!(history.is_empty());
+    }
 
     #[test]
     fn refreshing_and_expiring_connections_leave_previous_ticks_intact() {

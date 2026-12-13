@@ -56,9 +56,20 @@ impl Default for TickDetailState {
 static TICK_DETAILS: LazyLock<TickDetailState> = LazyLock::new(TickDetailState::default);
 static LAST_TICK: LazyLock<Mutex<Option<StatsTick>>> = LazyLock::new(|| Mutex::new(None));
 
-fn store_last_tick(tick: &StatsTick) {
-    if let Ok(mut slot) = LAST_TICK.lock() {
-        *slot = Some(tick.clone());
+/// Keep the full tick for instant expansion, leaving the compact view to emit.
+/// Move each process tree into the cache before cloning the app-level fields.
+fn cache_and_compact(tick: &mut StatsTick) {
+    let slot = LAST_TICK.lock();
+    let apps = tick
+        .apps
+        .iter_mut()
+        .map(|sample| {
+            let processes = std::mem::take(&mut sample.processes);
+            iris_core::AppSample { processes, ..sample.clone() }
+        })
+        .collect();
+    if let Ok(mut slot) = slot {
+        *slot = Some(StatsTick { apps, adapters: tick.adapters.clone(), ..*tick });
     }
 }
 
@@ -584,11 +595,7 @@ async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::R
                         last_tick_emit = tick.at_ms;
                         let detailed = state.detailed.load(Ordering::Acquire);
                         if !detailed {
-                            // keep the latest full tick so expanding an activity row populates immediately
-                            store_last_tick(&tick);
-                            for sample in &mut tick.apps {
-                                sample.processes.clear();
-                            }
+                            cache_and_compact(&mut tick);
                         } else {
                             clear_last_tick();
                         }
@@ -792,24 +799,48 @@ fn set_status(app: &AppHandle, online: bool, version: Option<String>, mismatch: 
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_last_tick, store_last_tick, take_last_tick};
-    use iris_core::{FirewallMode, StatsTick};
+    use super::{cache_and_compact, clear_last_tick, take_last_tick};
+    use iris_core::{AppId, AppSample, ByteCounts, FirewallMode, ProcSample, StatsTick};
 
     #[test]
-    fn cached_tick_roundtrips_and_clears() {
+    fn cached_tick_keeps_processes_without_copying_them_into_the_summary() {
         clear_last_tick();
-        let tick = StatsTick {
+        let mut tick = StatsTick {
             at_ms: 42,
             total_rate_sent: 10,
             total_rate_recv: 20,
-            apps: Vec::new(),
+            apps: vec![AppSample {
+                app: AppId::from_path("example.exe"),
+                name: Some("example".into()),
+                rate_sent: 10,
+                rate_recv: 20,
+                total: ByteCounts { sent: 30, recv: 40 },
+                connections: 0,
+                online: true,
+                hosts: vec!["example.test".into()],
+                processes: vec![ProcSample {
+                    pid: 7,
+                    service: Some("example".into()),
+                    rate_sent: 10,
+                    rate_recv: 20,
+                    total: ByteCounts { sent: 30, recv: 40 },
+                    online: true,
+                    conns: Vec::new(),
+                }],
+            }],
             adapters: Vec::new(),
             mode: FirewallMode::Ask,
         };
-        store_last_tick(&tick);
-        assert_eq!(take_last_tick().map(|t| t.at_ms), Some(42));
+        let mut expected = tick.clone();
+        let processes = tick.apps[0].processes.as_ptr();
+        cache_and_compact(&mut tick);
+        let mut full = take_last_tick().unwrap();
+        assert_eq!(full, expected);
+        assert_eq!(full.apps[0].processes.as_ptr(), processes);
+        expected.apps[0].processes.clear();
+        assert_eq!(tick, expected);
         assert!(take_last_tick().is_none());
-        store_last_tick(&tick);
+        cache_and_compact(&mut full);
         clear_last_tick();
         assert!(take_last_tick().is_none());
     }

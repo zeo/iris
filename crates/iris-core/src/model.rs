@@ -68,6 +68,18 @@ impl AppId {
         return AppId(path.to_owned());
     }
 
+    /// Normalize an owned image path without copying an already trimmed
+    /// string. Keep full Unicode case mapping for non-ASCII Windows paths.
+    pub fn from_owned_path(mut path: String) -> Self {
+        if path.trim().len() != path.len() || (cfg!(windows) && !path.is_ascii()) {
+            return Self::from_path(&path);
+        }
+        if cfg!(windows) {
+            path.make_ascii_lowercase();
+        }
+        Self(path)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -97,6 +109,33 @@ pub struct KnownApp {
 #[cfg(test)]
 mod app_id_tests {
     use super::AppId;
+
+    #[test]
+    fn owned_paths_match_borrowed_identity() {
+        for path in [
+            "",
+            " \t\u{2003}",
+            " C:/Program Files/Iris.exe  ",
+            "C:/APP/ΣΙΣ.exe",
+            "C:/İris/Å.exe",
+            "\u{00a0}/opt/X/ß\u{2002}",
+            "/opt/Iris/ß",
+            "c:\\Program Files\\IRIS.exe",
+        ] {
+            assert_eq!(
+                AppId::from_owned_path(path.to_owned()),
+                AppId::from_path(path)
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_owned_path_reuses_its_buffer() {
+        let path = "C:/Program Files/Iris/IRIS.exe".to_owned();
+        let data = path.as_ptr();
+        let id = AppId::from_owned_path(path);
+        assert_eq!(id.as_str().as_ptr(), data);
+    }
 
     #[test]
     fn trims_image_paths() {

@@ -174,7 +174,7 @@ impl Tracker {
                 .get(&remote.remote)
                 .map_or_else(|| remote.remote.to_string(), |name| name.to_string());
             by_host
-                .entry((AppId::from_path(&remote.path).0, host))
+                .entry((AppId::from_owned_path(remote.path).0, host))
                 .or_default()
                 .add(remote.bytes);
         }

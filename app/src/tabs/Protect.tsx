@@ -120,6 +120,9 @@ const compareName =
     ? new Intl.Collator().compare
     : (a: string, b: string) => a.localeCompare(b);
 
+const compareLabels = (a: { label: string }, b: { label: string }) =>
+  a.label === b.label ? 0 : compareName(a.label, b.label);
+
 // sort apps with no recent network activity into their own group at
 // the bottom, where they can be cleared out individually or all at once. iris
 // counts a vanished executable as inactive too: those are the entries that
@@ -128,6 +131,18 @@ export function isInactive(row: AppRow, now: number): boolean {
   if (row.sample?.online) return false;
   if (row.installed === false) return true;
   return row.lastSeen !== undefined && now - row.lastSeen > INACTIVE_AFTER_MS;
+}
+
+// Check insertion order as well as names so stable ties stay exact.
+function reuseNameOrder(rows: Map<string, AppRow>, previous: AppRow[], slots: Uint32Array, ordered: AppRow[]) {
+  let slot = 0;
+  for (const row of rows.values()) {
+    const index = slots[slot++];
+    const old = previous[index];
+    if (row.app !== old.app || row.name !== old.name) return false;
+    ordered[index] = row;
+  }
+  return true;
 }
 
 function hostsFor(sample?: AppSample): string {
@@ -185,7 +200,11 @@ export function Protect() {
     void refreshKnownApps();
   });
 
-  const appRows = createMemo<AppRow[]>(() => {
+  // An unchanged inventory normally arrives in the same insertion order
+  // even when rates and hosts change. Keep only the name-sort permutation,
+  // never old rows, rules or measurements.
+  let nameOrder: { dir: number; slots: Uint32Array } | undefined;
+  const appRows = createMemo<AppRow[]>((previous) => {
     const byPath = new Map<string, AppRow>();
     for (const known of knownApps()) {
       byPath.set(pathKey(known.app), {
@@ -196,10 +215,13 @@ export function Protect() {
         installed: known.installed,
       });
     }
+    const knownCount = byPath.size;
+    let stableNames = true;
     for (const sample of engine.apps()) {
       const key = pathKey(sample.app);
       const row = byPath.get(key);
       if (sample.online || row) {
+        if (sample.name != null && sample.name !== row?.name) stableNames = false;
         byPath.set(key, {
           app: sample.app,
           name: sample.name ?? row?.name,
@@ -217,11 +239,17 @@ export function Protect() {
       byPath.set(key, row);
     }
 
-
     const needle = query().trim().toLowerCase();
     const mode = filter();
     const sortKey = sort();
     const dir = sortDirection() === "desc" ? -1 : 1;
+    const byName = stableNames && sortKey === "app" && mode === "all" && !needle &&
+      knownCount > 0 && byPath.size === knownCount && previous.length === knownCount;
+    if (nameOrder && (!byName || nameOrder.slots.length !== knownCount)) nameOrder = undefined;
+    const ordered = byName ? new Array<AppRow>(knownCount) : undefined;
+    if (ordered && nameOrder?.dir === dir && reuseNameOrder(byPath, previous, nameOrder.slots, ordered)) {
+      return ordered;
+    }
     const entries: Array<{ row: AppRow; label: string; metric: number }> = [];
 
     for (const row of byPath.values()) {
@@ -241,20 +269,30 @@ export function Protect() {
       if (sortKey === "down") metric = row.sample?.rate_recv ?? 0;
       else if (sortKey === "up") metric = row.sample?.rate_sent ?? 0;
       else if (sortKey === "session") metric = (row.sample?.total.recv ?? 0) + (row.sample?.total.sent ?? 0);
+      else if (ordered) metric = entries.length; // source slot for name sort
       entries.push({ row, label, metric });
     }
 
     if (sortKey === "app") {
-      entries.sort((a, b) => (a.label === b.label ? 0 : compareName(a.label, b.label) * dir));
+      entries.sort(dir === 1 ? compareLabels : (a, b) => -compareLabels(a, b));
+      if (ordered) {
+        const slots = nameOrder?.slots ?? new Uint32Array(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+          slots[entries[i].metric] = i;
+          ordered[i] = entries[i].row;
+        }
+        nameOrder = { dir, slots };
+        return ordered;
+      }
     } else {
       entries.sort((a, b) => {
         const order = (a.metric - b.metric) * dir;
         if (order !== 0) return order;
-        return a.label === b.label ? 0 : compareName(a.label, b.label);
+        return compareLabels(a, b);
       });
     }
     return entries.map((entry) => entry.row);
-  });
+  }, []);
 
   // active rows first, then the inactive group. both keep the
   // chosen sort within the group.

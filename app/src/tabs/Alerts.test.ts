@@ -191,3 +191,46 @@ it("keeps unchanged notices on refresh without reusing decision prompts or unper
     dispose();
   }
 });
+
+it("leaves notices alone in Blocks and shows the latest list when switching back", async () => {
+  localStorage.setItem("alerts.filter", JSON.stringify("blocks"));
+  let reads = 0;
+  let message = "initial";
+  vi.mocked(invoke).mockClear().mockImplementation(async (name) => {
+    if (name === "list_blocked") return [];
+    if (name !== "list_alerts") return null;
+    const value = message;
+    return [{
+      id: 8, at_ms: 1000, acknowledged: false,
+      get kind() {
+        reads++;
+        return { kind: "plugin", source: "fixture", message: value };
+      },
+    }];
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Alerts, host);
+  const choose = (index: number) => host.querySelectorAll<HTMLButtonElement>(".seg button")[index].click();
+  try {
+    await refreshAlerts();
+    await refreshAlerts();
+    expect(reads).toBe(0);
+    expect(host.textContent).toContain("Nothing blocked");
+    choose(0);
+    expect(host.textContent).toContain("initial");
+    choose(2);
+    reads = 0;
+    message = "current";
+    await refreshAlerts();
+    await refreshAlerts();
+    expect(reads).toBe(0);
+    choose(3);
+    expect(host.querySelector(".alert-body")?.textContent).toBe("current");
+    expect(vi.mocked(invoke).mock.calls.every(([name]) => ["list_blocked", "list_alerts"].includes(name))).toBe(true);
+  } finally {
+    dispose();
+    host.remove();
+    localStorage.removeItem("alerts.filter");
+  }
+});

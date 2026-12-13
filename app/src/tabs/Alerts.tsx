@@ -70,6 +70,7 @@ export function Alerts() {
   const RENDER_CAP = 200;
   const list = createMemo(() => {
     const f = filter();
+    if (f === "blocks") return []; // separate log; release hidden notice rows
     let a = alerts();
     if (f === "new apps") a = a.filter((x) => x.kind.kind === "new_app");
     else if (f === "flags") a = a.filter((x) => x.kind.kind === "plugin" || x.kind.kind === "watch");

@@ -1,4 +1,4 @@
-import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createSignal, For, Index, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { Icon } from "./Icon";
 import { Sparkline } from "./Sparkline";
 import { engine } from "../lib/engine";
@@ -6,6 +6,60 @@ import { fetchPanel, type Panel, type Widget } from "../lib/plugins";
 
 // how often an open panel tab re-asks its plugin for fresh state
 const PANEL_REFRESH_MS = 5_000;
+
+function sameValues<T>(a: T[], b: T[]) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameRows(a: string[][], b: string[][]) {
+  return a.length === b.length && a.every((row, i) => sameValues(row, b[i]));
+}
+
+// Compare the wire model directly instead of serializing both panels.
+function sameWidget(a: Widget, b: Widget): boolean {
+  if ("Stat" in a) {
+    return "Stat" in b && a.Stat.label === b.Stat.label && a.Stat.value === b.Stat.value;
+  }
+  if ("Table" in a) {
+    return "Table" in b && sameValues(a.Table.columns, b.Table.columns) && sameRows(a.Table.rows, b.Table.rows);
+  }
+  if ("Sparkline" in a) {
+    return "Sparkline" in b && a.Sparkline.label === b.Sparkline.label &&
+      sameValues(a.Sparkline.points, b.Sparkline.points);
+  }
+  if ("Kv" in a) return "Kv" in b && sameRows(a.Kv, b.Kv);
+  if ("BadgeRow" in a) return "BadgeRow" in b && sameRows(a.BadgeRow, b.BadgeRow);
+  return "Note" in b && a.Note === b.Note;
+}
+
+// Keep unchanged tables and text mounted when only a neighboring counter
+// changes. A changed panel can resize or restyle a sparkline, so leave that
+// canvas on its existing remount path.
+function reuseWidgets(previous: Panel | null, fresh: Panel) {
+  if (!previous) return fresh;
+  let changed = previous.title !== fresh.title || previous.widgets.length !== fresh.widgets.length;
+  const widgets = fresh.widgets.map((widget, i) => {
+    const old = previous.widgets[i];
+    if (!old || !sameWidget(old, widget)) {
+      changed = true;
+      return widget;
+    }
+    return "Sparkline" in widget ? widget : old;
+  });
+  return changed ? { ...fresh, widgets } : previous;
+}
+
+type DisplayWidget = Widget | { Stats: { label: string; value: string }[] };
+
+// A display slot can switch kind on any poll. Narrow the current value,
+// rather than capturing the first occupant of that slot.
+function widgetOf<K extends string>(widget: DisplayWidget, kind: K) {
+  return kind in widget && (widget as Extract<DisplayWidget, Record<K, unknown>>);
+}
 
 // renders a plugin's declarative panel with the same primitives the built-in
 // tabs use. the plugin only ever supplies data, never markup or script.
@@ -21,9 +75,7 @@ export function PanelView(props: { id: string; name: string }) {
     if (!engine.online()) return;
     try {
       const fresh = await fetchPanel(props.id);
-      // keep the same object when the poll returns identical data, so the
-      // widget rows (and their canvases) are not torn down and rebuilt every 5s
-      setPanel((prev) => (JSON.stringify(prev) === JSON.stringify(fresh) ? prev : fresh));
+      setPanel((prev) => reuseWidgets(prev, fresh));
       setErr("");
       failures = 0;
     } catch (e) {
@@ -56,7 +108,7 @@ export function PanelView(props: { id: string; name: string }) {
   // consecutive stats sit side by side as tiles, like the built-in summaries
   const grouped = () => {
     const widgets = panel()?.widgets ?? [];
-    const out: (Widget | { Stats: { label: string; value: string }[] })[] = [];
+    const out: DisplayWidget[] = [];
     for (const w of widgets) {
       const last = out[out.length - 1];
       if ("Stat" in w) {
@@ -94,10 +146,10 @@ export function PanelView(props: { id: string; name: string }) {
           </Show>
         }
       >
-        <For each={grouped()}>
+        <Index each={grouped()}>
           {(w) => (
             <Switch>
-              <Match when={"Stats" in w && w}>
+              <Match when={widgetOf(w(), "Stats")}>
                 {(stats) => (
                   <div class="tiles">
                     <For each={stats().Stats}>
@@ -111,7 +163,7 @@ export function PanelView(props: { id: string; name: string }) {
                   </div>
                 )}
               </Match>
-              <Match when={"Kv" in w && w}>
+              <Match when={widgetOf(w(), "Kv")}>
                 {(kv) => (
                   <div class="panel props pw">
                     <For each={kv().Kv}>
@@ -125,7 +177,7 @@ export function PanelView(props: { id: string; name: string }) {
                   </div>
                 )}
               </Match>
-              <Match when={"Table" in w && w}>
+              <Match when={widgetOf(w(), "Table")}>
                 {(t) => (
                   <div class="panel pw scrollx">
                     <table class="tbl">
@@ -135,21 +187,21 @@ export function PanelView(props: { id: string; name: string }) {
                         </tr>
                       </thead>
                       <tbody>
-                        <For each={t().Table.rows}>
+                        <Index each={t().Table.rows}>
                           {(row) => (
                             <tr>
-                              <For each={row.slice(0, t().Table.columns.length)}>
+                              <For each={row().slice(0, t().Table.columns.length)}>
                                 {(cell) => <td>{cell}</td>}
                               </For>
                             </tr>
                           )}
-                        </For>
+                        </Index>
                       </tbody>
                     </table>
                   </div>
                 )}
               </Match>
-              <Match when={"BadgeRow" in w && w}>
+              <Match when={widgetOf(w(), "BadgeRow")}>
                 {(b) => (
                   <div class="badge-row pw">
                     <For each={b().BadgeRow}>
@@ -162,22 +214,22 @@ export function PanelView(props: { id: string; name: string }) {
                   </div>
                 )}
               </Match>
-              <Match when={"Sparkline" in w && w}>
+              <Match when={widgetOf(w(), "Sparkline")} keyed>
                 {(s) => (
                   <div class="panel pw spark-widget">
-                    <div class="plabel">{s().Sparkline.label}</div>
+                    <div class="plabel">{s.Sparkline.label}</div>
                     <div class="spark-well">
-                      <Sparkline data={() => s().Sparkline.points.map((p) => ({ sent: p, recv: 0 }))} />
+                      <Sparkline data={() => s.Sparkline.points.map((p) => ({ sent: p, recv: 0 }))} />
                     </div>
                   </div>
                 )}
               </Match>
-              <Match when={"Note" in w && w}>
+              <Match when={widgetOf(w(), "Note")}>
                 {(n) => <p class="panel-note pw">{n().Note}</p>}
               </Match>
             </Switch>
           )}
-        </For>
+        </Index>
       </Show>
     </section>
   );

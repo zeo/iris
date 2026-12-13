@@ -71,6 +71,28 @@ it("keeps live Graph slots while updating ranks, adapter labels, rates and icons
     await vi.waitFor(() => expect(second.querySelector("img")?.src).toBe("data:,slow"));
     expect(first.querySelector("img")?.src).toBe("data:,fast");
     expect(mock.icons.slice().sort()).toEqual(["/fast", "/slow"]);
+
+    // A late leader displaces only the last tie, not the earliest one.
+    const ranked = [
+      app("/idle", 0, 0),
+      app("/first", 7, 3),
+      app("C:\\second", 0, 10),
+      app("/third", 2, 8),
+      app("/fourth", 10, 0),
+      app("/fifth", 1, 9),
+      app("/sixth", 6, 4),
+      { ...app("/leader", 80, 20), name: "Leader" },
+      app("/last", 10, 0),
+    ];
+    const order = ranked.map((a) => a.app);
+    tick(ranked, []);
+    expect(Array.from(rows(), (r) => r.querySelector(".name")?.textContent)).toEqual([
+      "Leader", "first", "second", "third", "fourth", "fifth",
+    ]);
+    expect(first.querySelector<HTMLElement>(".meter span")?.style.width).toBe("100%");
+    expect(bar.style.width).toBe("10%");
+    expect(ranked.map((a) => a.app)).toEqual(order);
+
     tick([], []);
     expect(rows()).toHaveLength(0);
     expect(tile()).toBeNull();

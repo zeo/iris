@@ -2,7 +2,7 @@ import { createMemo, createResource, createSignal, For, Index, Show } from "soli
 import { invoke } from "../lib/host";
 import { BandwidthGraph, type Sample } from "../components/BandwidthGraph";
 import { AppIcon } from "../components/AppIcon";
-import { adapterLabel, engine } from "../lib/engine";
+import { adapterLabel, engine, type AppSample } from "../lib/engine";
 import { rate } from "../lib/format";
 import { fileName } from "../lib/path";
 
@@ -51,21 +51,32 @@ export function Graph() {
   const series = (): Sample[] => (range() === "5m" ? engine.ring() : history() ?? []);
   const peak = () => series().reduce((m, s) => Math.max(m, s.sent, s.recv), 0);
 
-  const top = createMemo(() =>
-    engine
-      .apps()
-      .map((a) => ({
-        app: a.app,
-        name: a.name ?? fileName(a.app),
-        dn: a.rate_recv,
-        up: a.rate_sent,
-        total: a.rate_recv + a.rate_sent,
-      }))
-      .filter((a) => a.total > 0)
-      .sort((x, y) => y.total - x.total)
-      .slice(0, 6),
-  );
-  const topPeak = () => Math.max(1, ...top().map((a) => a.total));
+  const top = createMemo(() => {
+    const limit = 6;
+    const ranked: AppSample[] = [];
+    // Only the six visible rows need labels. Insert after equal rates to
+    // preserve engine order, just like a stable descending sort.
+    for (const app of engine.apps()) {
+      const rate = app.rate_recv + app.rate_sent;
+      if (!(rate > 0)) continue;
+      let rank = ranked.length;
+      while (rank > 0) {
+        const previous = ranked[rank - 1];
+        if (previous.rate_recv + previous.rate_sent >= rate) break;
+        if (rank < limit) ranked[rank] = previous;
+        rank--;
+      }
+      if (rank < limit) ranked[rank] = app;
+    }
+    return ranked.map((a) => ({
+      app: a.app,
+      name: a.name ?? fileName(a.app),
+      dn: a.rate_recv,
+      up: a.rate_sent,
+      total: a.rate_recv + a.rate_sent,
+    }));
+  });
+  const topPeak = () => Math.max(1, top()[0]?.total ?? 0);
 
   return (
     <section>

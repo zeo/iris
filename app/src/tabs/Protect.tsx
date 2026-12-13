@@ -178,14 +178,11 @@ export function Protect() {
   // rules and the app inventory can change while the UI was offline (service
   // restart, elevated import), so one missed refresh leaves stale rows until a
   // manual action happens to trigger another read
-  let lastOnline = false;
   createEffect(() => {
     if (!engine.online()) return;
-    if (lastOnline) return;
-    lastOnline = true;
-    refreshRules();
-    refreshProposals();
-    refreshKnownApps();
+    void refreshRules();
+    void refreshProposals();
+    void refreshKnownApps();
   });
 
   const appRows = createMemo<AppRow[]>(() => {

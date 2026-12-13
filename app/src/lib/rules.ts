@@ -71,9 +71,13 @@ export function describeLifetime(rule: Rule, now = Date.now()): string {
   return minutes >= 120 ? `${Math.round(minutes / 60)} h left` : `${minutes} min left`;
 }
 
+// A delayed reply from an older connection must not overwrite a newer read.
+let latestRulesRead = 0;
 export async function refreshRules(): Promise<void> {
+  const read = ++latestRulesRead;
   try {
     const next = await invoke<StoredRule[]>("list_rules");
+    if (read !== latestRulesRead) return;
     const blocked = new Set<string>();
     for (const r of next) {
       if (r.enabled && r.rule.action === "block" && coversWholeApp(r.rule)) {

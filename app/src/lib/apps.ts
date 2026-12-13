@@ -12,17 +12,27 @@ export interface KnownApp {
 const [knownApps, setKnownApps] = createSignal<KnownApp[]>([]);
 export { knownApps };
 
+// A newer read supersedes the old one. Remember successful removals only
+// until this read settles, since a later connection may see the app again.
+let pendingRemovals: Set<string> | undefined;
 export async function refreshKnownApps(): Promise<void> {
+  const removed = new Set<string>();
+  pendingRemovals = removed;
   try {
-    setKnownApps(await invoke<KnownApp[]>("list_apps"));
+    const next = await invoke<KnownApp[]>("list_apps");
+    if (pendingRemovals !== removed) return;
+    setKnownApps(removed.size ? next.filter((app) => !removed.has(app.app)) : next);
   } catch {
     /* engine offline */
+  } finally {
+    if (pendingRemovals === removed) pendingRemovals = undefined;
   }
 }
 
 export async function forgetKnownApp(path: string): Promise<void> {
   try {
     await invoke("forget_app", { path });
+    pendingRemovals?.add(path);
     setKnownApps((apps) => apps.filter((app) => app.app !== path));
   } catch {
     /* engine offline */
@@ -34,6 +44,9 @@ export async function forgetKnownApps(paths: string[]): Promise<number> {
   if (paths.length === 0) return 0;
   const gone = new Set(paths);
   const removed = await invoke<number>("forget_apps", { paths });
+  if (pendingRemovals) {
+    for (const path of gone) pendingRemovals.add(path);
+  }
   setKnownApps((apps) => apps.filter((app) => !gone.has(app.app)));
   return removed;
 }

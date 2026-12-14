@@ -103,3 +103,45 @@ it("reuses unchanged name order but breaks ties in the latest stream order", () 
     vi.restoreAllMocks();
   }
 });
+
+it("requests details only for visible expanded apps and restores expansion when they return", () => {
+  const sample = (app: string): AppSample => ({
+    app, name: null, connections: 1, online: true, rate_sent: 0, rate_recv: 0,
+    total: { sent: 0, recv: 0 }, hosts: [], processes: [],
+  });
+  const a = sample("/alpha");
+  const b = sample("/beta");
+  const [apps, setApps] = createSignal([a, b]);
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Activity, host);
+  const search = (value: string) => {
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Filter apps"]')!;
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  try {
+    host.querySelector<HTMLElement>(".app-row")!.click();
+    expect(activityExpanded()).toBe(true);
+    search("beta");
+    expect(activityExpanded()).toBe(false);
+    host.querySelector<HTMLElement>(".app-row")!.click();
+    expect(activityExpanded()).toBe(true);
+    search("");
+    expect(host.querySelectorAll(".app-row .chev.open")).toHaveLength(2);
+    setApps([b]);
+    expect(activityExpanded()).toBe(true);
+    setApps([sample("/other")]);
+    expect(activityExpanded()).toBe(false);
+    // Compact rows have no processes yet. Request the host's cached full tick.
+    setApps([a]);
+    expect(activityExpanded()).toBe(true);
+    expect(host.querySelector(".app-row .chev.open")).not.toBeNull();
+  } finally {
+    dispose();
+    host.remove();
+    vi.restoreAllMocks();
+  }
+  expect(activityExpanded()).toBe(false);
+});

@@ -83,11 +83,6 @@ export function Activity() {
     }
   };
 
-  createEffect(() => {
-    setActivityExpanded(openApps().size > 0);
-  });
-  onCleanup(() => setActivityExpanded(false));
-
   // Keep only indices into the unfiltered stream, not labels or samples.
   // If rates shuffled the input, use last tick's permutation as a sort
   // hint, breaking collation ties in the current stream's order.
@@ -144,6 +139,14 @@ export function Activity() {
     }
     return unchanged ? previous : filtered;
   }, []);
+
+  // Remember expansion through filters and temporary departures, but only
+  // request the full process tree while a displayed row actually needs it.
+  createEffect(() => {
+    const open = openApps();
+    setActivityExpanded(open.size > 0 && rows().some((row) => open.has(row.app)));
+  });
+  onCleanup(() => setActivityExpanded(false));
 
   const summary = createMemo(() => {
     let online = 0;

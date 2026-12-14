@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { expect, it, vi } from "vitest";
 import { engine, type AppSample, type Conn } from "../lib/engine";
+import * as format from "../lib/format";
 import { invoke } from "../lib/host";
 import { setRateUnits } from "../lib/settings";
 import { Activity } from "./Activity";
@@ -22,11 +23,11 @@ it("keeps direction icons stable but inspects the latest connection", () => {
     local_port: 12345, host: "service.invalid", direction: "outbound",
     state: "active", rate_sent: 0, rate_recv: 0,
   };
-  const appsFor = (conn: Conn): AppSample[] => {
+  const appsFor = (conn: Conn, ...others: Conn[]): AppSample[] => {
     const stats = { online: true, rate_sent: 0, rate_recv: conn.rate_recv, total: { sent: 0, recv: 500 } };
     return [{
-      ...stats, app: "/fixture", connections: 1, name: null, hosts: [],
-      processes: [{ ...stats, pid: 42, service: null, conns: [conn] }],
+      ...stats, app: "/fixture", connections: 1 + others.length, name: null, hosts: [],
+      processes: [{ ...stats, pid: 42, service: null, conns: [conn, ...others] }],
     }];
   };
   const [apps, setApps] = createSignal(appsFor(first));
@@ -85,6 +86,31 @@ it("keeps direction icons stable but inspects the latest connection", () => {
     expect(replacement.querySelector(".local")?.textContent).toBe(":12346");
     replacement.click();
     expect(selected.mock.calls[3][0]).toBe(moved);
+    // A copy of an idle connection should not be reformatted just because
+    // its sibling changed. After reordering, inspect the new sample by key.
+    const idle = { ...moved, local_port: 12347, rate_sent: 47 };
+    setApps(appsFor(moved, idle));
+    const sibling = host.querySelectorAll<HTMLTableRowElement>(".conn-row")[1];
+    const rate = vi.spyOn(format, "rate");
+    const fresh = structuredClone(idle);
+    setApps(appsFor({ ...moved, rate_recv: 15 }, fresh));
+    expect(rate).not.toHaveBeenCalledWith(47);
+    expect(replacement.cells[1].textContent).toBe("120 bit/s");
+    sibling.click();
+    expect(selected.mock.calls.at(-1)?.[0]).toBe(fresh);
+    setApps(appsFor(fresh, moved));
+    expect(host.querySelector(".conn-row")).toBe(sibling);
+    const latest = structuredClone(fresh);
+    setApps(appsFor(latest, structuredClone(moved)));
+    sibling.click();
+    expect(selected.mock.calls.at(-1)?.[0]).toBe(latest);
+    setApps(appsFor({ ...latest, rate_sent: 55 }, moved));
+    expect(sibling.cells[2].textContent).toBe("440 bit/s");
+    setApps(appsFor({ ...latest, host: "resolved.invalid", rate_sent: 55 }, moved));
+    expect(sibling.getAttribute("aria-label")).toBe("Inspect connection resolved.invalid:53");
+    setApps(appsFor(moved));
+    expect(host.querySelectorAll(".conn-row")).toHaveLength(1);
+    expect(host.querySelector(".conn-row")).toBe(replacement);
     expect(vi.mocked(invoke).mock.calls.every(([name]) => ["app_icon", "host_prefs"].includes(name))).toBe(true);
   } finally {
     observer.disconnect();

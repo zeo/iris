@@ -300,9 +300,7 @@ export function Activity() {
                                   <td class="num">{bytes(proc().total.sent + proc().total.recv)}</td>
                                 </tr>
                                 <Show when={procOpen()}>
-                                  <Key each={proc().conns} by={(c) => `${c.remote.protocol}:${c.remote.addr}:${c.remote.port}:${c.local_port}`}>
-                                    {(c) => <ConnRow c={c()} onSelect={() => setSel({ app: appPath, conn: c() })} />}
-                                  </Key>
+                                  <ConnectionRows conns={proc().conns} onSelect={(conn) => setSel({ app: appPath, conn })} />
                                   <Show when={proc().conns.length === 0}>
                                     <tr class="conn-row"><td colSpan={8} class="conn-empty">no active connections</td></tr>
                                   </Show>
@@ -325,6 +323,35 @@ export function Activity() {
         {(s) => <ConnDetails app={s.app} conn={s.conn} onClose={() => setSel(null)} />}
       </Show>
     </section>
+  );
+}
+
+// A detailed tick replaces every connection object, even for idle sockets.
+// Reuse only rows whose identity and visible fields still match in place.
+// The drawer always opens the latest sample, not the retained display row.
+function ConnectionRows(props: { conns: Conn[]; onSelect: (conn: Conn) => void }) {
+  const rows = createMemo<Conn[]>((previous) => {
+    const next = props.conns;
+    if (next.length !== previous.length) return next;
+    let result = previous;
+    for (let i = 0; i < next.length; i++) {
+      const a = previous[i];
+      const b = next[i];
+      if (
+        a.rate_recv === b.rate_recv && a.rate_sent === b.rate_sent &&
+        a.state === b.state && a.direction === b.direction && a.local_port === b.local_port &&
+        a.remote.port === b.remote.port && a.remote.protocol === b.remote.protocol &&
+        a.remote.addr === b.remote.addr && a.host === b.host
+      ) continue;
+      if (result === previous) result = previous.slice();
+      result[i] = b;
+    }
+    return result;
+  }, []);
+  return (
+    <Key each={rows()} by={(c) => `${c.remote.protocol}:${c.remote.addr}:${c.remote.port}:${c.local_port}`}>
+      {(c, index) => <ConnRow c={c()} onSelect={() => props.onSelect(props.conns[index()])} />}
+    </Key>
   );
 }
 

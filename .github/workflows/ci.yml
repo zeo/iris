@@ -10,6 +10,11 @@ on:
   schedule:
     - cron: '0 0 * * 0'
   workflow_dispatch:
+    inputs:
+      idle:
+        description: Measure the disconnected Windows desktop in tray and visible states
+        type: boolean
+        default: false
   workflow_call:
 
 # the windows and linux jobs build the whole (heavy) Rust workspace on hosted
@@ -70,6 +75,12 @@ jobs:
           if ($text.Contains("http://localhost:1423")) {
             throw "release desktop still points at the development server"
           }
+      # Reuse the packaged binary only for explicitly requested diagnostics.
+      - name: Measure disconnected Windows desktop
+        if: (github.event_name == 'workflow_dispatch' && inputs.idle) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[idle]'))
+        shell: powershell
+        timeout-minutes: 5
+        run: ./tests/idle/iris.ps1
       - name: test
         run: cargo test --locked
       - name: clippy

@@ -134,9 +134,9 @@ export function isInactive(row: AppRow, now: number): boolean {
 }
 
 // Check insertion order as well as names so stable ties stay exact.
-function reuseNameOrder(rows: Map<string, AppRow>, previous: AppRow[], slots: Uint32Array, ordered: AppRow[]) {
+function reuseNameOrder(rows: AppRow[], previous: AppRow[], slots: Uint32Array, ordered: AppRow[]) {
   let slot = 0;
-  for (const row of rows.values()) {
+  for (const row of rows) {
     const index = slots[slot++];
     const old = previous[index];
     if (row.app !== old.app || row.name !== old.name) return false;
@@ -200,43 +200,69 @@ export function Protect() {
     void refreshKnownApps();
   });
 
-  // An unchanged inventory normally arrives in the same insertion order
-  // even when rates and hosts change. Keep only the name-sort permutation,
-  // never old rows, rules or measurements.
-  let nameOrder: { dir: number; slots: Uint32Array } | undefined;
-  const appRows = createMemo<AppRow[]>((previous) => {
-    const byPath = new Map<string, AppRow>();
+  // The inventory and rules change on refresh, not on every telemetry
+  // tick. Build the static rows once, keeping rule-only paths separate:
+  // they come after live apps and must not admit unknown offline samples.
+  const inventory = createMemo(() => {
+    const slots = new Map<string, number>();
+    const rows: AppRow[] = [];
     for (const known of knownApps()) {
-      byPath.set(pathKey(known.app), {
+      const key = pathKey(known.app);
+      const slot = slots.get(key) ?? rows.length;
+      slots.set(key, slot);
+      rows[slot] = {
         app: known.app,
         name: known.name ?? undefined,
         rules: [],
         lastSeen: known.last_seen,
         installed: known.installed,
-      });
+      };
     }
-    const knownCount = byPath.size;
+    const ruleOnly = new Map<string, AppRow>();
+    for (const stored of rules()) {
+      const key = pathKey(stored.rule.app);
+      const slot = slots.get(key);
+      if (slot !== undefined) {
+        rows[slot].rules.push(stored);
+      } else {
+        const row = ruleOnly.get(key) ?? { app: stored.rule.app, rules: [] };
+        row.rules.push(stored);
+        ruleOnly.set(key, row);
+      }
+    }
+    return { rows, slots, ruleOnly };
+  });
+
+  // Overlay each tick without retaining last tick's samples. Unchanged
+  // inventory rows keep their identity for the keyed table.
+  let nameOrder: { dir: number; slots: Uint32Array } | undefined;
+  const appRows = createMemo<AppRow[]>((previous) => {
+    const base = inventory();
+    const knownCount = base.rows.length;
+    const rows = base.rows.slice();
+    const extra = new Map<string, number>();
     let stableNames = true;
     for (const sample of engine.apps()) {
       const key = pathKey(sample.app);
-      const row = byPath.get(key);
-      if (sample.online || row) {
-        if (sample.name != null && sample.name !== row?.name) stableNames = false;
-        byPath.set(key, {
-          app: sample.app,
-          name: sample.name ?? row?.name,
-          sample,
-          rules: row?.rules ?? [],
-          lastSeen: row?.lastSeen,
-          installed: row?.installed,
-        });
+      let slot = base.slots.get(key) ?? extra.get(key);
+      if (slot === undefined) {
+        if (!sample.online) continue;
+        slot = rows.length;
+        extra.set(key, slot);
       }
+      const row = rows[slot];
+      if (sample.name != null && sample.name !== row?.name) stableNames = false;
+      rows[slot] = {
+        app: sample.app,
+        name: sample.name ?? row?.name,
+        sample,
+        rules: row?.rules ?? base.ruleOnly.get(key)?.rules ?? [],
+        lastSeen: row?.lastSeen,
+        installed: row?.installed,
+      };
     }
-    for (const stored of rules()) {
-      const key = pathKey(stored.rule.app);
-      const row = byPath.get(key) ?? { app: stored.rule.app, rules: [] };
-      row.rules.push(stored);
-      byPath.set(key, row);
+    for (const [key, row] of base.ruleOnly) {
+      if (!extra.has(key)) rows.push(row);
     }
 
     const needle = query().trim().toLowerCase();
@@ -244,15 +270,15 @@ export function Protect() {
     const sortKey = sort();
     const dir = sortDirection() === "desc" ? -1 : 1;
     const byName = stableNames && sortKey === "app" && mode === "all" && !needle &&
-      knownCount > 0 && byPath.size === knownCount && previous.length === knownCount;
+      knownCount > 0 && rows.length === knownCount && previous.length === knownCount;
     if (nameOrder && (!byName || nameOrder.slots.length !== knownCount)) nameOrder = undefined;
     const ordered = byName ? new Array<AppRow>(knownCount) : undefined;
-    if (ordered && nameOrder?.dir === dir && reuseNameOrder(byPath, previous, nameOrder.slots, ordered)) {
+    if (ordered && nameOrder?.dir === dir && reuseNameOrder(rows, previous, nameOrder.slots, ordered)) {
       return ordered;
     }
     const entries: Array<{ row: AppRow; label: string; metric: number }> = [];
 
-    for (const row of byPath.values()) {
+    for (const row of rows) {
       if (mode === "active" && !row.sample?.online) continue;
       if (mode === "ruled" && row.rules.length === 0) continue;
       const label = row.sample?.name ?? row.name ?? fileName(row.app);

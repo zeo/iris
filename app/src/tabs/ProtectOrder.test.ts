@@ -6,6 +6,7 @@ import * as inventory from "../lib/apps";
 import { engine, type AppSample } from "../lib/engine";
 import { invoke } from "../lib/host";
 import * as paths from "../lib/path";
+import { refreshRules } from "../lib/rules";
 import { Protect } from "./Protect";
 
 vi.mock("../lib/host", () => ({ invoke: vi.fn(), revealItemInDir: vi.fn() }));
@@ -27,6 +28,7 @@ it("reuses only name order, preserving tie order, fresh samples, renames and sea
   vi.spyOn(engine, "apps").mockImplementation(apps);
   vi.mocked(invoke).mockImplementation(async (name) => name === "list_caps" ? [] : null);
   const fileName = vi.spyOn(paths, "fileName");
+  const pathKey = vi.spyOn(paths, "pathKey");
   const host = document.createElement("div");
   document.body.append(host);
   const dispose = render(Protect, host);
@@ -40,10 +42,12 @@ it("reuses only name order, preserving tie order, fresh samples, renames and sea
     expect(first()).toBe(seed[0].app);
     setApps([{ ...sample }]);
     fileName.mockClear();
+    pathKey.mockClear();
     const next = { ...sample, rate_recv: 70, hosts: ["fresh.invalid"] };
     setApps([next]);
     // The last app is outside the visible window and needn't be labelled again.
     expect(fileName).not.toHaveBeenCalledWith(seed[59].app);
+    expect(pathKey).not.toHaveBeenCalledWith(seed[59].app);
     expect(host.querySelector(".protect-table tbody")?.textContent).toContain("70 B/s");
     expect(host.querySelector(".remote-field")?.textContent).toBe("fresh.invalid");
 
@@ -64,6 +68,54 @@ it("reuses only name order, preserving tie order, fresh samples, renames and sea
   } finally {
     dispose();
     host.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+it("keeps inventory, live and rule-only ties in order without leaking samples between ticks", async () => {
+  const known = "/known/app";
+  const transient = "/live/app";
+  const ruled = "/ruled/app";
+  const sample = (app: string, online = true): AppSample => ({
+    app, name: null, online, connections: 1, rate_sent: 0, rate_recv: 70,
+    total: { sent: 0, recv: 70 }, hosts: ["fresh.invalid"], processes: [],
+  });
+  const [apps, setApps] = createSignal([sample(ruled, false), sample(transient)]);
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  vi.spyOn(inventory, "knownApps").mockReturnValue([
+    { app: known, name: null, installed: true, last_seen: Date.now() },
+  ]);
+  let blocked = ruled;
+  vi.mocked(invoke).mockImplementation(async (name) => {
+    if (name === "list_rules") return [{
+      id: 1, enabled: true, filter_ids: [1],
+      rule: { app: blocked, action: "block", direction: "outbound" },
+    }];
+    return name === "list_caps" ? [] : null;
+  });
+  await refreshRules();
+  const host = document.createElement("div");
+  const dispose = render(Protect, host);
+  const order = () => Array.from(host.querySelectorAll(".protect-app-meta small"), (el) => el.textContent);
+  const blockedPath = () => host.querySelector("tr.blocked .protect-app-meta small")?.textContent;
+  const remotes = () => Array.from(host.querySelectorAll(".remote-field"), (el) => el.textContent);
+  try {
+    expect(order()).toEqual([known, transient, ruled]);
+    expect(remotes()).toEqual(["no live endpoints", "fresh.invalid", "no live endpoints"]);
+    expect(blockedPath()).toBe(ruled);
+    setApps([sample(ruled), sample(transient), sample(known)]);
+    expect(order()).toEqual([known, ruled, transient]);
+    expect(remotes()).toEqual(["fresh.invalid", "fresh.invalid", "fresh.invalid"]);
+    expect(blockedPath()).toBe(ruled);
+    setApps([]);
+    expect(order()).toEqual([known, ruled]);
+    expect(remotes()).toEqual(["no live endpoints", "no live endpoints"]);
+    blocked = known;
+    await refreshRules();
+    expect(order()).toEqual([known]);
+    expect(blockedPath()).toBe(known);
+  } finally {
+    dispose();
     vi.restoreAllMocks();
   }
 });

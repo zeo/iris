@@ -1,6 +1,6 @@
 //! extract an application's icon from its executable and return it as a PNG data
 //! URI. runs in the unprivileged UI process. results are cached on the frontend,
-//! so this is called at most once per distinct app path.
+//! so visible rows share a read and recently used icons can be reused.
 
 /// return a `data:image/png;base64,...` URI for the exe's icon, or None.
 pub fn app_icon(path: String) -> Option<String> {

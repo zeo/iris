@@ -33,9 +33,6 @@ function summaryRow(row: ActivityRow, old?: ActivityRow): ActivityRow {
 function label(s: ActivityRow): string {
   return s.name ?? fileName(s.app);
 }
-function connLabel(c: Conn): string {
-  return `${c.host || c.remote.addr}:${c.remote.port}`;
-}
 
 type Sort = "rate" | "down" | "up" | "conns" | "name";
 type Filter = "all" | "online" | "offline";
@@ -333,6 +330,12 @@ export function Activity() {
 
 function ConnRow(props: { c: Conn; onSelect: () => void }) {
   const c = () => props.c;
+  // Protocol, address and both ports form the row key. The host can
+  // still resolve or change while this row stays mounted.
+  const { addr, port, protocol } = untrack(() => c().remote);
+  const localPort = untrack(() => c().local_port);
+  const host = createMemo(() => c().host);
+  const address = () => `${host() || addr}:${port}`;
   const out = createMemo(() => c().direction === "outbound");
   return (
     <tr
@@ -340,7 +343,7 @@ function ConnRow(props: { c: Conn; onSelect: () => void }) {
       classList={{ out: out(), in: !out() }}
       role="button"
       tabindex={0}
-      aria-label={`Inspect connection ${connLabel(c())}`}
+      aria-label={`Inspect connection ${address()}`}
       onClick={props.onSelect}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -352,15 +355,15 @@ function ConnRow(props: { c: Conn; onSelect: () => void }) {
       <td>
         <div class="conn-cell">
           <span class="dir"><Icon name={out() ? "out" : "in"} size={13} /></span>
-          <span class="addr" classList={{ host: !!c().host }} title={connLabel(c())}>{connLabel(c())}</span>
-          <span class="proto">{c().remote.protocol}</span>
+          <span class="addr" classList={{ host: !!host() }} title={address()}>{address()}</span>
+          <span class="proto">{protocol}</span>
           <span class="state">{c().state}</span>
         </div>
       </td>
       <td class="num">{rate(c().rate_recv)}</td>
       <td class="num">{rate(c().rate_sent)}</td>
       <td colSpan={3} />
-      <td class="num local">:{c().local_port}</td>
+      <td class="num local">:{localPort}</td>
       <td />
     </tr>
   );

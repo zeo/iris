@@ -44,8 +44,10 @@ it("keeps direction icons stable but inspects the latest connection", () => {
     const arrow = row.querySelector(".dir svg")!;
     const path = arrow.firstChild;
     observer.observe(arrow, { subtree: true, childList: true });
-    const updated = structuredClone(first);
+    const readHost = vi.fn(() => first.host);
+    const updated = { ...structuredClone(first), get host() { return readHost(); } };
     setApps(appsFor(updated));
+    expect(readHost).toHaveBeenCalledTimes(1);
     expect(observer.takeRecords()).toHaveLength(0);
     expect(document.activeElement).toBe(row);
     row.click();
@@ -72,6 +74,17 @@ it("keeps direction icons stable but inspects the latest connection", () => {
     row.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
     expect(selected.mock.calls[2][0]).toBe(next);
     expect(document.activeElement).toBe(row);
+    const moved: Conn = {
+      ...next, remote: { addr: "192.0.2.7", port: 53, protocol: "udp" }, local_port: 12346,
+    };
+    setApps(appsFor(moved));
+    const replacement = host.querySelector<HTMLTableRowElement>(".conn-row")!;
+    expect(replacement).not.toBe(row);
+    expect(replacement.querySelector(".addr")?.textContent).toBe("192.0.2.7:53");
+    expect(replacement.querySelector(".proto")?.textContent).toBe("udp");
+    expect(replacement.querySelector(".local")?.textContent).toBe(":12346");
+    replacement.click();
+    expect(selected.mock.calls[3][0]).toBe(moved);
     expect(vi.mocked(invoke).mock.calls.every(([name]) => ["app_icon", "host_prefs"].includes(name))).toBe(true);
   } finally {
     observer.disconnect();

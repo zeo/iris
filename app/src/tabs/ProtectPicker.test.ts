@@ -65,3 +65,51 @@ it("indexes picker exclusions only while open and uses current apps and rules on
     vi.restoreAllMocks();
   }
 });
+
+it("keeps unchanged picker choices and focus without retaining closed or replaced rows", async () => {
+  const [apps, setApps] = createSignal<AppSample[]>([
+    { ...sample("/first"), name: "First Δ" },
+    { ...sample("/second"), name: "Second" },
+  ]);
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  vi.mocked(invoke).mockResolvedValue([]);
+  await refreshRules();
+  const root = document.createElement("div");
+  document.body.append(root);
+  const dispose = render(Protect, root);
+  const choices = () => Array.from(root.querySelectorAll<HTMLButtonElement>(".picker-row"));
+  const names = () => choices().map((button) => button.querySelector(".name")!.textContent);
+  const open = () => root.querySelector<HTMLButtonElement>(".protect-command button")!.click();
+  const close = () => root.querySelector<HTMLButtonElement>('.picker-head [aria-label="close"]')!.click();
+  try {
+    open();
+    const [first, second] = choices();
+    second.focus();
+    expect(document.activeElement).toBe(second);
+    setApps((items) => items.map((item, index) => ({
+      ...item, rate_recv: 900 + index, hosts: ["fresh.example.invalid"],
+    })));
+    expect(choices()).toEqual([first, second]);
+    expect(document.activeElement).toBe(second);
+    setApps([
+      { ...sample("/second"), name: "Second renamed" },
+      { ...sample("/first"), name: "First Δ" },
+      { ...sample("/first"), name: "Duplicate display row" },
+    ]);
+    expect(names()).toEqual(["Second renamed", "First Δ", "Duplicate display row"]);
+    expect(choices()[0]).not.toBe(second);
+    const replaced = choices();
+    close();
+    expect(choices()).toEqual([]);
+    setApps([{ ...sample("/second"), name: "Latest second" }]);
+    open();
+    expect(names()).toEqual(["Latest second"]);
+    expect(choices()[0]).not.toBe(replaced[0]);
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "rule_add" || name === "set_cap")).toEqual([]);
+  } finally {
+    dispose();
+    root.remove();
+    vi.restoreAllMocks();
+  }
+});
+

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js";
 import { Key } from "@solid-primitives/keyed";
 import { invoke, revealItemInDir } from "../lib/host";
 import { AppIcon } from "../components/AppIcon";
@@ -512,11 +512,49 @@ export function Protect() {
     }
     return paths;
   });
-  const candidates = () => {
+  type CandidateView = Pick<AppSample, "app" | "name"> & { key: number };
+  type PickerView = { slots: CandidateView[]; keys: number[]; byKey: Map<number, CandidateView> };
+  const noCandidates: PickerView = { slots: [], keys: [], byKey: new Map() };
+  const releaseCandidates = (view: PickerView) => {
+    if (view === noCandidates) return;
+    view.slots.length = 0;
+    view.byKey.clear();
+  };
+  let nextCandidateKey = 0;
+  const candidateView = createMemo<PickerView>((previous) => {
+    // Drop the display projection on close. The rendered rows keep only
+    // their primitive key and the same app path/name they show and act on.
+    if (!adding()) {
+      releaseCandidates(previous);
+      return noCandidates;
+    }
     const covered = coveredPaths();
     const apps = engine.apps();
-    return covered?.size ? apps.filter((sample) => !covered.has(pathKey(sample.app))) : apps;
-  };
+    let next: CandidateView[] | undefined;
+    let index = 0;
+    for (const sample of apps) {
+      if (covered?.size && covered.has(pathKey(sample.app))) continue;
+      const old = previous.slots[index];
+      if (old?.app === sample.app && old.name === sample.name) {
+        next?.push(old);
+      } else {
+        next ??= previous.slots.slice(0, index);
+        next.push({ key: nextCandidateKey++, app: sample.app, name: sample.name });
+      }
+      index++;
+    }
+    const slots = next ?? (index === previous.slots.length ? previous.slots : previous.slots.slice(0, index));
+    if (slots === previous.slots) return previous;
+    const keys: number[] = [];
+    const byKey = new Map<number, CandidateView>();
+    for (const item of slots) {
+      keys.push(item.key);
+      byKey.set(item.key, item);
+    }
+    releaseCandidates(previous);
+    return { slots, keys, byKey };
+  }, noCandidates);
+  onCleanup(() => releaseCandidates(untrack(candidateView)));
 
   const blockedCount = () =>
     new Set(
@@ -750,40 +788,44 @@ export function Protect() {
             </div>
           </div>
           <div class="picker-list">
-            <For each={candidates()} fallback={<div class="picker-empty">no uncovered live applications</div>}>
-              {(sample) => (
-                <button
-                  class="picker-row"
-                  onClick={async () => {
-                    setToolError("");
-                    try {
-                      const choice = action();
-                      if (choice === "limit") {
-                        const kb = Number(limitKb());
-                        if (!Number.isFinite(kb) || kb <= 0) throw new Error("Enter a limit above 0 KB/s.");
-                        const rate = Math.round(kb * 1024);
-                        const existing = caps().find((cap) => pathKey(cap.app) === pathKey(sample.app));
-                        await setCap(
-                          sample.app,
-                          direction() === "outbound" ? rate : (existing?.up_bytes_per_sec ?? null),
-                          direction() === "inbound" ? rate : (existing?.down_bytes_per_sec ?? null),
-                        );
+            <For each={candidateView().keys} fallback={<div class="picker-empty">no uncovered live applications</div>}>
+              {(key) => {
+                const app = untrack(() => candidateView().byKey.get(key)!.app);
+                const name = untrack(() => candidateView().byKey.get(key)!.name);
+                return (
+                  <button
+                    class="picker-row"
+                    onClick={async () => {
+                      setToolError("");
+                      try {
+                        const choice = action();
+                        if (choice === "limit") {
+                          const kb = Number(limitKb());
+                          if (!Number.isFinite(kb) || kb <= 0) throw new Error("Enter a limit above 0 KB/s.");
+                          const rate = Math.round(kb * 1024);
+                          const existing = caps().find((cap) => pathKey(cap.app) === pathKey(app));
+                          await setCap(
+                            app,
+                            direction() === "outbound" ? rate : (existing?.up_bytes_per_sec ?? null),
+                            direction() === "inbound" ? rate : (existing?.down_bytes_per_sec ?? null),
+                          );
                       } else {
-                        await addRule(sample.app, direction(), choice, ruleOptions());
+                        await addRule(app, direction(), choice, ruleOptions());
                       }
                     } catch (error) {
                       setToolError(String(error));
                     }
                   }}
                 >
-                  <AppIcon path={sample.app} />
-                  <span class="name">{sample.name ?? fileName(sample.app)}</span>
+                  <AppIcon path={app} />
+                  <span class="name">{name ?? fileName(app)}</span>
                   <span class="grow" />
                   <span class={`decision-mark ${action()}`}>
                     {action() === "limit" ? `${limitKb()} KB/s ${direction() === "outbound" ? "up" : "down"}` : `${action()} ${direction() === "outbound" ? "out" : "in"}`}
                   </span>
                 </button>
-              )}
+                );
+              }}
             </For>
           </div>
         </div>

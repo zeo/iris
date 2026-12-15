@@ -92,5 +92,10 @@ export function createAppIcon(path: Accessor<string>) {
       release(current, icon);
     });
   });
-  return () => entry()?.src() || undefined;
+  // A remount renders before the effect acquires its entry. Peek without
+  // starting IPC to avoid building and discarding an SVG on every cache hit.
+  return () => {
+    const current = entry();
+    return (current ? current.src() : recent.get(key()) ?? active.get(key())?.src()) || undefined;
+  };
 }

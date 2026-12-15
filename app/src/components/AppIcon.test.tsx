@@ -101,3 +101,33 @@ it("bounds host reads, drops abandoned work and drains shared icons after failur
     dispose();
   }
 });
+
+it("renders active and recently cached icons on the first pass, before effects run", async () => {
+  vi.mocked(invoke).mockClear().mockResolvedValue("data:,warm");
+  const path = "/warm-remount";
+  const host = document.createElement("div");
+  const dispose = render(() => <AppIcon path={path} />, host);
+  const checkFirstPass = () => {
+    const target = document.createElement("div");
+    let first: string | undefined;
+    const unmount = render(() => {
+      const row = <div><AppIcon path={path} /></div> as HTMLDivElement;
+      first = row.querySelector("img")?.src;
+      return row;
+    }, target);
+    try {
+      expect(first).toBe("data:,warm");
+      expect(target.querySelector("img")?.src).toBe(first);
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+    }
+  };
+  try {
+    await vi.waitFor(() => expect(host.querySelector("img")?.src).toBe("data:,warm"));
+    checkFirstPass();
+  } finally {
+    dispose();
+  }
+  checkFirstPass();
+});

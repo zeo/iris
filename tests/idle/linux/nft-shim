@@ -1,0 +1,9 @@
+#!/bin/bash
+# benchmark-only stand-in for nft, bind-mounted by engine.sh inside its mount
+# namespace: a kernel without the nft queue expression rejects the engine's
+# ruleset, so queue statements become accept and the real nft gets the rest
+if [ "${1:-}" = "-f" ] && [ "${2:-}" = "-" ]; then
+  sed -E 's/queue num [0-9]+( bypass)?/accept/' | "$NFT_REAL" "$@"
+else
+  exec "$NFT_REAL" "$@"
+fi

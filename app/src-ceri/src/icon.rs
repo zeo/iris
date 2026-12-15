@@ -98,15 +98,20 @@ pub(crate) mod linux {
     }
 
     fn desktop_matches(text: &str, path: &str, binary: &str) -> bool {
-        for key in ["Exec", "TryExec"] {
-            if let Some(val) = field(text, key) {
-                let first = val.split_whitespace().next().unwrap_or("");
-                let base = Path::new(first)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(first);
-                if base == binary {
-                    return true;
+        // A direct match always contains the literal executable name.
+        // Skip two line-by-line scans of unrelated (often translated)
+        // desktop files, but still try a renamed AppImage's identity.
+        if text.contains(binary) {
+            for key in ["Exec", "TryExec"] {
+                if let Some(val) = field(text, key) {
+                    let first = val.split_whitespace().next().unwrap_or("");
+                    let base = Path::new(first)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(first);
+                    if base == binary {
+                        return true;
+                    }
                 }
             }
         }
@@ -238,6 +243,25 @@ pub(crate) mod linux {
         fn matches_the_desktop_executable_directly() {
             let desktop = "Exec=/usr/bin/browser %U\nIcon=browser\n";
             assert!(desktop_matches(desktop, "/usr/bin/browser", "browser"));
+        }
+
+        #[test]
+        fn executable_text_is_only_a_prefilter() {
+            let path = "/usr/bin/éditeur";
+            let desktop = "Name=éditeur\nExec=éditeur-extra --open éditeur\nIcon=éditeur\n";
+            assert!(!desktop_matches(desktop, path, "éditeur"));
+            let desktop = "Exec=wrapper\r\nTryExec=/usr/bin/éditeur %U\r\n";
+            assert!(desktop_matches(desktop, path, "éditeur"));
+        }
+
+        #[test]
+        fn renamed_appimage_can_match_just_the_window_class() {
+            let desktop = "Exec=wrapper\nStartupWMClass=My-Tool\n";
+            assert!(desktop_matches(
+                desktop,
+                "/opt/mytool-2.0.AppImage",
+                "mytool-2.0.AppImage"
+            ));
         }
 
         #[test]

@@ -56,20 +56,22 @@ impl Default for TickDetailState {
 static TICK_DETAILS: LazyLock<TickDetailState> = LazyLock::new(TickDetailState::default);
 static LAST_TICK: LazyLock<Mutex<Option<StatsTick>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Keep the full tick for instant expansion, leaving the compact view to emit.
-/// Move each process tree into the cache before cloning the app-level fields.
-fn cache_and_compact(tick: &mut StatsTick) {
+/// Ceri serializes and queues the borrowed summary synchronously. Keep the
+/// replay slot locked until the trees are back so an expansion can't overtake
+/// this summary. The callback must not re-enter the tick cache.
+fn emit_compact(mut tick: StatsTick, emit: impl FnOnce(&StatsTick)) {
     let slot = LAST_TICK.lock();
-    let apps = tick
+    let trees: Vec<_> = tick
         .apps
         .iter_mut()
-        .map(|sample| {
-            let processes = std::mem::take(&mut sample.processes);
-            iris_core::AppSample { processes, ..sample.clone() }
-        })
+        .map(|sample| std::mem::take(&mut sample.processes))
         .collect();
+    emit(&tick);
     if let Ok(mut slot) = slot {
-        *slot = Some(StatsTick { apps, adapters: tick.adapters.clone(), ..*tick });
+        for (sample, processes) in tick.apps.iter_mut().zip(trees) {
+            sample.processes = processes;
+        }
+        *slot = Some(tick);
     }
 }
 
@@ -677,7 +679,7 @@ async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::R
                     }
                 }
                 match msg {
-                    ServerMessage::Tick(mut tick) => {
+                    ServerMessage::Tick(tick) => {
                         // only the main window draws ticks; skip the json and the
                         // page round trip while it is closed
                         if !crate::main_open(app) {
@@ -696,12 +698,12 @@ async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::R
                         }
                         last_tick_emit = tick.at_ms;
                         let detailed = state.detailed.load(Ordering::Acquire);
-                        if !detailed {
-                            cache_and_compact(&mut tick);
-                        } else {
+                        if detailed {
                             clear_last_tick();
+                            app.emit_to("main", "engine-tick", tick);
+                        } else {
+                            emit_compact(tick, |summary| app.emit_to("main", "engine-tick", summary));
                         }
-                        app.emit_to("main", "engine-tick", tick);
                     }
                     ServerMessage::Alert(alert) => {
                         crate::prompt::show(app, &alert);
@@ -901,7 +903,7 @@ fn set_status(app: &AppHandle, online: bool, version: Option<String>, mismatch: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_and_compact, clear_last_tick, graph_buckets, host_summary, take_last_tick, usage_totals};
+    use super::{clear_last_tick, emit_compact, graph_buckets, host_summary, take_last_tick, usage_totals};
     use iris_core::{AppId, AppSample, ByteCounts, FirewallMode, ProcSample, StatsTick};
 
     #[test]
@@ -1005,16 +1007,30 @@ mod tests {
             adapters: Vec::new(),
             mode: FirewallMode::Ask,
         };
-        let mut expected = tick.clone();
+        let mut other = tick.apps[0].clone();
+        other.app = AppId::from_path("other.exe");
+        other.processes[0].pid = 8;
+        tick.apps.push(other);
+        let expected = tick.clone();
+        let mut summary = tick.clone();
+        for app in &mut summary.apps {
+            app.processes.clear();
+        }
         let processes = tick.apps[0].processes.as_ptr();
-        cache_and_compact(&mut tick);
-        let mut full = take_last_tick().unwrap();
+        let hosts = tick.apps[0].hosts.as_ptr();
+        let mut emitted = false;
+        emit_compact(tick, |compact| {
+            assert_eq!(compact, &summary);
+            assert_eq!(compact.apps[0].hosts.as_ptr(), hosts);
+            emitted = true;
+        });
+        assert!(emitted);
+        let full = take_last_tick().unwrap();
         assert_eq!(full, expected);
         assert_eq!(full.apps[0].processes.as_ptr(), processes);
-        expected.apps[0].processes.clear();
-        assert_eq!(tick, expected);
+        assert_eq!(full.apps[0].hosts.as_ptr(), hosts);
         assert!(take_last_tick().is_none());
-        cache_and_compact(&mut full);
+        emit_compact(full, |_| {});
         clear_last_tick();
         assert!(take_last_tick().is_none());
     }

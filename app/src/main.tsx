@@ -1,15 +1,24 @@
 import { render } from "solid-js/web";
-import { ErrorBoundary } from "solid-js";
+import { ErrorBoundary, lazy, onMount } from "solid-js";
 import "@fontsource/hanken-grotesk/400.css";
 import "@fontsource/hanken-grotesk/500.css";
 import "@fontsource/hanken-grotesk/600.css";
 import "@fontsource/geist-mono/400.css";
 import "@fontsource/geist-mono/500.css";
 import "@fontsource/newsreader/400-italic.css";
-import { App } from "./App";
 import { ConnectionPrompt } from "./components/ConnectionPrompt";
 import { initDisplayScale } from "./lib/display";
 import "./styles.css";
+
+const hideBoot = () => document.getElementById("boot")?.remove();
+
+// The notification-only window does not need the full dashboard.
+const App = lazy(() => import("./App").then(({ App: Dashboard }) => ({
+  default: () => {
+    onMount(hideBoot);
+    return <Dashboard />;
+  },
+})));
 
 const root = document.getElementById("root");
 if (!root) throw new Error("root element missing");
@@ -27,15 +36,18 @@ window.addEventListener("contextmenu", (event) => {
 render(
   () => (
     <ErrorBoundary
-      fallback={(err, reset) => (
-        <div class="crash">
-          <h1>something broke</h1>
-          <pre>{String(err)}</pre>
-          <button class="btn" onClick={reset}>
-            reload
-          </button>
-        </div>
-      )}
+      fallback={(err, reset) => {
+        hideBoot();
+        return (
+          <div class="crash">
+            <h1>something broke</h1>
+            <pre>{String(err)}</pre>
+            <button class="btn" onClick={reset}>
+              reload
+            </button>
+          </div>
+        );
+      }}
     >
       {connectionPrompts ? <ConnectionPrompt /> : <App />}
     </ErrorBoundary>
@@ -45,4 +57,4 @@ render(
 
 initDisplayScale();
 
-document.getElementById("boot")?.remove();
+if (connectionPrompts) hideBoot();

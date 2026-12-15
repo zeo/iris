@@ -361,7 +361,8 @@ export function Protect() {
       if (isInactive(row, current)) inactive.push(row);
       else live.push(row);
     }
-    // A nonempty sample list already invalidates the rows on every tick.
+    // Avoid a second scan on live feeds. Even if identical compact rows
+    // are reused, the raw clock will still recheck this mixed inventory.
     const through = tableSamples() ? current : live.reduce(
       (end, row) => row.lastSeen === undefined ? end : Math.min(end, row.lastSeen + INACTIVE_AFTER_MS),
       Infinity,

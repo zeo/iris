@@ -1,4 +1,4 @@
-import { batch, createSignal } from "solid-js";
+import { batch, createSignal, untrack } from "solid-js";
 import { invoke, listen } from "./host";
 import type { Sample } from "../components/BandwidthGraph";
 import { upsertProposal, type RuleProposal } from "./proposals";
@@ -103,7 +103,11 @@ const [online, setOnline] = createSignal(false);
 const [version, setVersion] = createSignal<string | null>(null);
 const [mismatch, setMismatch] = createSignal(false);
 const [tick, setTick] = createSignal<StatsTick | null>(null);
-const [ring, setRing] = createSignal<Sample[]>([]);
+// Even when a full silent window is unchanged, notify charts so they
+// can detect a new display scale without a resize event.
+const [ring, setRing] = createSignal<Sample[]>([], { equals: false });
+const QUIET = Object.freeze({ sent: 0, recv: 0 });
+let quietRun = 0;
 // Most pushes have no full-map reader. Keep point lookups reactive without
 // copying every previous endpoint on every event. Once a caller takes a
 // snapshot, detach it on the next write so earlier snapshots stay stable.
@@ -157,6 +161,24 @@ function mergeEnrichment(target: EnrichTarget, annotations: Annotation[]) {
   });
 }
 
+// Even with sockets open, a quiet feed can repeat the same compact rows.
+// Share only those rows, never process details, a changed host or order.
+function sameIdleApps(previous: AppSample[], next: AppSample[]) {
+  if (previous.length !== next.length) return false;
+  for (let i = 0; i < next.length; i++) {
+    const a = previous[i], b = next[i];
+    if (
+      a.app !== b.app || a.name !== b.name || a.online !== b.online || a.connections !== b.connections ||
+      a.rate_sent !== 0 || a.rate_recv !== 0 || b.rate_sent !== 0 || b.rate_recv !== 0 ||
+      a.processes.length || b.processes.length ||
+      a.total.sent !== b.total.sent || a.total.recv !== b.total.recv ||
+      a.hidden_hosts !== b.hidden_hosts || a.hosts.length !== b.hosts.length || a.hosts.length > 2 ||
+      a.hosts[0] !== b.hosts[0] || a.hosts[1] !== b.hosts[1]
+    ) return false;
+  }
+  return true;
+}
+
 // register the host event listeners once. safe to call from any component's
 // onMount; subsequent calls are no-ops.
 export function initEngine() {
@@ -171,6 +193,7 @@ export function initEngine() {
     if (!e.payload.online) {
       setHealth(null);
       setTick(null);
+      quietRun = 0;
       setRing([]);
       setCaptureDegraded(false);
       // the reconnect's first tick must land immediately, not wait out a stale
@@ -186,13 +209,18 @@ export function initEngine() {
       // an out-of-order stamp (wall clock stepped back after sleep) must still
       // pass the gate, or every view freezes on stale data until time catches up
       if (t.at_ms < lastVisibleTick || t.at_ms - lastVisibleTick >= tickCadenceMs) {
-        setTick(t);
+        // Keep the new stamp, adapters and mode even when only the clock advances.
+        const previous = t.total_rate_sent === 0 && t.total_rate_recv === 0 && t.apps.length ? untrack(tick) : null;
+        setTick(previous && sameIdleApps(previous.apps, t.apps) ? { ...t, apps: previous.apps } : t);
         lastVisibleTick = t.at_ms;
       }
       if (t.at_ms !== lastRingAtMs) {
         lastRingAtMs = t.at_ms;
-        const sample = { sent: t.total_rate_sent, recv: t.total_rate_recv };
+        const sample = t.total_rate_sent === 0 && t.total_rate_recv === 0
+          ? QUIET : { sent: t.total_rate_sent, recv: t.total_rate_recv };
         setRing((r) => {
+          if (sample === QUIET && quietRun === RING) return r;
+          quietRun = sample === QUIET ? quietRun + 1 : 0;
           if (r.length < RING) return [...r, sample];
           const next = r.slice(1);
           next.push(sample);

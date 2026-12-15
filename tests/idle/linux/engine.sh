@@ -8,14 +8,15 @@
 # nothing outside, next to a desktop-like load (load.py). prints the engine's
 # CPU over the window, per thread, and its memory at the end. needs root,
 # unshare (util-linux), python3 and nft. set PROBE to a command to run
-# against the engine ($E) just before the window, e.g. an strace attach.
+# against the engine ($E) just before the window, e.g. an strace attach, and
+# CHATTER to a number of unix socket messages per second for a busy desktop.
 set -euo pipefail
 BIN=$(realpath "$1"); SECS=${2:-60}; NPROC=${3:-250}; FDS=${4:-40}
 DIR=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cp "$(command -v nft)" "$WORK/nft.real"
-export BIN SECS NPROC FDS DIR WORK PROBE="${PROBE:-}"
+export BIN SECS NPROC FDS DIR WORK PROBE="${PROBE:-}" CHATTER="${CHATTER:-0}"
 unshare -n -p -f --mount-proc bash -c '
 set -u
 # the engine needs its sandbox account and state dirs; keep them in scratch
@@ -29,7 +30,7 @@ printf 1000 > /var/lib/iris/desktop.uid; chmod 600 /var/lib/iris/desktop.uid
 # kernels without the nft queue expression: queue statements become accept
 mount --bind "$DIR/nft-shim" "$(command -v nft)"
 mountpoint -q /sys/kernel/tracing || mount -t tracefs nodev /sys/kernel/tracing || true
-python3 -I "$DIR/load.py" "$NPROC" "$FDS" & WL=$!
+python3 -I "$DIR/load.py" "$NPROC" "$FDS" "$CHATTER" & WL=$!
 sleep 4
 nfds=$(ls /proc/*/fd 2>/dev/null | wc -l)
 ntcp=$(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -vc local_address || true)
@@ -38,16 +39,25 @@ NFT_REAL="$WORK/nft.real" RUST_LOG=${RUST_LOG:-warn} "$BIN" --console >"$WORK/en
 sleep 15
 [ -n "$PROBE" ] && eval "$PROBE"
 read -r -a a < /proc/$E/stat; t0=$((a[13]+a[14]))
-declare -A T0; for t in /proc/$E/task/*; do read -r -a b < $t/stat; T0[$t]=$((b[13]+b[14])); done
+tcsw() { awk "/ctxt_switches/{s+=\$2} END{print s}" $1/status; }
+declare -A T0 W0; for t in /proc/$E/task/*; do read -r -a b < $t/stat; T0[$t]=$((b[13]+b[14])); W0[$t]=$(tcsw $t); done
+others() { for p in /proc/[0-9]*; do [ "${p#/proc/}" = "$E" ] || cat $p/stat 2>/dev/null; done | awk "{s+=\$14+\$15} END{print s}"; }
+o0=$(others)
+csw() { cat /proc/$E/task/*/status | awk "/ctxt_switches/{s+=\$2} END{print s}"; }
+c0=$(csw)
 sleep "$SECS"
+c1=$(csw)
+o1=$(others)
 read -r -a a < /proc/$E/stat; t1=$((a[13]+a[14]))
 for t in /proc/$E/task/*; do
   read -r -a b < $t/stat
-  echo "  thread $(cat $t/comm): $((b[13]+b[14]-${T0[$t]:-0})) ticks in window"
+  echo "  thread $(cat $t/comm): $((b[13]+b[14]-${T0[$t]:-0})) ticks, $(( $(tcsw $t)-${W0[$t]:-0} )) wakeups in window"
 done
 rss=$(awk "/^VmRSS/{print \$2}" /proc/$E/status); pss=$(awk "/^Pss:/{print \$2}" /proc/$E/smaps_rollup)
+anon=$(awk "/^RssAnon/{print \$2}" /proc/$E/status); file=$(awk "/^RssFile/{print \$2}" /proc/$E/status)
 echo "procs=$nprocs fds~$nfds tcp_sockets=$ntcp cpu_ticks=$((t1-t0)) over ${SECS}s" \
-  "(=$(( (t1-t0)*1000/SECS/100 )) ms cpu/s) rss_kb=$rss pss_kb=$pss"
+  "(=$(( (t1-t0)*1000/SECS/100 )) ms cpu/s) rss_kb=$rss pss_kb=$pss anon_kb=$anon file_kb=$file" \
+  "wakeups=$(( (c1-c0)/SECS ))/s load_ticks=$((o1-o0))"
 kill $E; sleep 1; kill -9 $E 2>/dev/null || true; kill $WL || true; sleep 1
 grep -i error "$WORK/engine.log" | tail -3 || true
 '

@@ -9,6 +9,9 @@ fcntl.ioctl(_s, 0x8914, struct.pack('16sH14s', b'lo', _flags | 1, b''))
 _s.close()
 NPROC = int(sys.argv[1]) if len(sys.argv) > 1 else 250
 FDS = int(sys.argv[2]) if len(sys.argv) > 2 else 40
+# optional desktop IPC chatter: unix socket messages per second each way, like a
+# compositor, audio server or browser processes talk (0 = off, the default)
+CHATTER = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", 47000)); srv.listen(512)
 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); udp.bind(("127.0.0.1", 47053))
@@ -43,6 +46,16 @@ if pid == 0:
             except OSError: pass
         n += 3; time.sleep(3)
 kids.append(pid)
+if CHATTER > 0:
+    pid = os.fork()
+    if pid == 0:
+        a, b = socket.socketpair()
+        batch = max(1, CHATTER // 100)
+        while True:
+            for _ in range(batch):
+                a.send(b"m"); b.recv(16); b.send(b"r"); a.recv(16)
+            time.sleep(0.01)
+    kids.append(pid)
 # server: accept and drain
 import selectors
 sel = selectors.DefaultSelector(); sel.register(srv, selectors.EVENT_READ); sel.register(udp, selectors.EVENT_READ)

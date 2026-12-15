@@ -149,7 +149,10 @@ function hostsFor(sample?: AppSample): string {
   if (!sample) return "no live endpoints";
   const list = sample.hosts;
   if (list.length === 0) return sample.online ? "waiting for connection" : "last seen this session";
-  return list.length > 2 ? `${list.slice(0, 2).join(", ")} +${list.length - 2}` : list.join(", ");
+  // Detailed ticks still carry all hosts, including on an immediate replay.
+  const hidden = sample.hidden_hosts ?? list.length - 2;
+  const shown = list.length > 2 ? list.slice(0, 2) : list;
+  return hidden > 0 ? `${shown.join(", ")} +${hidden}` : shown.join(", ");
 }
 
 export function Protect() {

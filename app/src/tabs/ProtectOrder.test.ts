@@ -57,6 +57,15 @@ it("reuses only name order, preserving tie order, fresh samples, renames and sea
     expect(first()).toBe(seed[0].app);
     search("fresh.invalid");
     expect(first()).toBe(seed[0].app);
+    const hosts = ["first.invalid", "fresh.invalid", "third.invalid", "fourth.invalid"];
+    const label = "first.invalid, fresh.invalid +2";
+    for (const row of [{ ...next, hosts: hosts.slice(0, 2), hidden_hosts: 2 }, { ...next, hosts }]) {
+      setApps([row]);
+      expect(first()).toBe(seed[0].app);
+      const cell = host.querySelector(".remote-field");
+      expect(cell?.textContent).toBe(label);
+      expect(cell?.getAttribute("title")).toBe(label);
+    }
     setApps([sample]);
     expect(first()).toBeUndefined();
     search("");

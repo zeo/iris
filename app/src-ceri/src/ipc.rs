@@ -56,21 +56,70 @@ impl Default for TickDetailState {
 static TICK_DETAILS: LazyLock<TickDetailState> = LazyLock::new(TickDetailState::default);
 static LAST_TICK: LazyLock<Mutex<Option<StatsTick>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Ceri serializes and queues the borrowed summary synchronously. Keep the
-/// replay slot locked until the trees are back so an expansion can't overtake
-/// this summary. The callback must not re-enter the tick cache.
-fn emit_compact(mut tick: StatsTick, emit: impl FnOnce(&StatsTick)) {
-    let slot = LAST_TICK.lock();
-    let trees: Vec<_> = tick
-        .apps
-        .iter_mut()
-        .map(|sample| std::mem::take(&mut sample.processes))
-        .collect();
-    emit(&tick);
-    if let Ok(mut slot) = slot {
-        for (sample, processes) in tick.apps.iter_mut().zip(trees) {
-            sample.processes = processes;
+/// The compact desktop event is a borrowed projection, not the service
+/// protocol. Only Protect consumes the host rollup: it displays and searches
+/// the first two names and a count. Keep the full tick for Activity replay.
+#[derive(Serialize)]
+struct CompactTick<'a> {
+    at_ms: u64,
+    total_rate_sent: u64,
+    total_rate_recv: u64,
+    #[serde(serialize_with = "compact_apps")]
+    apps: &'a [iris_core::AppSample],
+    adapters: &'a [iris_core::AdapterSample],
+    mode: iris_core::FirewallMode,
+}
+
+fn compact_apps<S: serde::Serializer>(apps: &[iris_core::AppSample], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Summary<'a> {
+        app: &'a iris_core::AppId,
+        name: &'a Option<String>,
+        rate_sent: u64,
+        rate_recv: u64,
+        total: ByteCounts,
+        connections: u32,
+        online: bool,
+        hosts: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hidden_hosts: Option<usize>,
+        processes: &'a [iris_core::ProcSample],
+    }
+
+    serializer.collect_seq(apps.iter().map(|sample| {
+        let iris_core::AppSample {
+            app, name, rate_sent, rate_recv, total, connections, online, hosts, processes: _,
+        } = sample;
+        let shown = hosts.len().min(2);
+        Summary {
+            app,
+            name,
+            rate_sent: *rate_sent,
+            rate_recv: *rate_recv,
+            total: *total,
+            connections: *connections,
+            online: *online,
+            hosts: &hosts[..shown],
+            hidden_hosts: (hosts.len() > shown).then_some(hosts.len() - shown),
+            processes: &[],
         }
+    }))
+}
+
+/// Ceri serializes synchronously. Hold the replay slot until the summary
+/// is queued so an expansion can't overtake it. The callback must not re-enter.
+fn emit_compact(tick: StatsTick, emit: impl FnOnce(CompactTick<'_>)) {
+    let slot = LAST_TICK.lock();
+    let StatsTick { at_ms, total_rate_sent, total_rate_recv, apps, adapters, mode } = &tick;
+    emit(CompactTick {
+        at_ms: *at_ms,
+        total_rate_sent: *total_rate_sent,
+        total_rate_recv: *total_rate_recv,
+        apps,
+        adapters,
+        mode: *mode,
+    });
+    if let Ok(mut slot) = slot {
         *slot = Some(tick);
     }
 }
@@ -1010,18 +1059,23 @@ mod tests {
         let mut other = tick.apps[0].clone();
         other.app = AppId::from_path("other.exe");
         other.processes[0].pid = 8;
+        other.hosts = ["A.test", "b.test", "c.test", "d.test"].map(String::from).to_vec();
         tick.apps.push(other);
         let expected = tick.clone();
         let mut summary = tick.clone();
         for app in &mut summary.apps {
             app.processes.clear();
         }
+        let mut summary = serde_json::to_value(&summary).unwrap();
+        summary["apps"][1]["hosts"] = serde_json::json!(["A.test", "b.test"]);
+        summary["apps"][1]["hidden_hosts"] = serde_json::json!(2);
         let processes = tick.apps[0].processes.as_ptr();
         let hosts = tick.apps[0].hosts.as_ptr();
         let mut emitted = false;
         emit_compact(tick, |compact| {
-            assert_eq!(compact, &summary);
             assert_eq!(compact.apps[0].hosts.as_ptr(), hosts);
+            assert_eq!(compact.apps[0].processes.as_ptr(), processes);
+            assert_eq!(serde_json::to_value(compact).unwrap(), summary);
             emitted = true;
         });
         assert!(emitted);

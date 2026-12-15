@@ -38,6 +38,8 @@ export interface AppSample {
   connections: number;
   online: boolean;
   hosts: string[];
+  // Compact desktop ticks carry just the visible host names and the excess.
+  hidden_hosts?: number;
   processes: ProcSample[];
 }
 export type AdapterKind = "ethernet" | "wifi" | "vpn" | "loopback" | "other";

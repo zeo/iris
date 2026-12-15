@@ -42,3 +42,7 @@ maxminddb = "0.32"
 lto = true
 codegen-units = 1
 strip = true
+
+# SQLite's own default; -O3 measured no faster on the store's queries
+[profile.release.package.libsqlite3-sys]
+opt-level = 2

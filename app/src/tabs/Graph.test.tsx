@@ -2,7 +2,8 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { expect, it, vi } from "vitest";
-import { engine, initEngine } from "../lib/engine";
+import { engine, initEngine, type AdapterSample, type AppSample } from "../lib/engine";
+import * as format from "../lib/format";
 import { Graph } from "./Graph";
 
 const mock = vi.hoisted(() => ({
@@ -247,6 +248,51 @@ it("keeps the selected window on reconnect until its latest refresh settles", as
     dispose();
     host.remove();
     mock.history.mockReset();
+    vi.restoreAllMocks();
+  }
+});
+
+it("skips repeated idle ranks, peak and tile text without hiding adapter or traffic changes", () => {
+  const readApp = vi.fn(() => 0);
+  const readHistory = vi.fn(() => 0);
+  const idle: AppSample = {
+    app: "/idle", name: null, online: true, connections: 1, total: { sent: 0, recv: 0 },
+    rate_sent: 0, get rate_recv() { return readApp(); }, hosts: [], processes: [],
+  };
+  const wifi: AdapterSample = { kind: "wifi", rate_sent: 0, rate_recv: 0, total: { sent: 0, recv: 0 } };
+  const [apps, updateApps] = createSignal([idle], { equals: false });
+  const [ring, updateRing] = createSignal([{ sent: 0, get recv() { return readHistory(); } }], { equals: false });
+  const [adapters, updateAdapters] = createSignal([wifi]);
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  vi.spyOn(engine, "ring").mockImplementation(ring);
+  vi.spyOn(engine, "adapters").mockImplementation(adapters);
+  const rate = vi.spyOn(format, "rate");
+  const host = document.createElement("div");
+  const dispose = render(Graph, host);
+  try {
+    expect(host.querySelector(".adapters .k")?.textContent).toBe("Wi-Fi");
+    readApp.mockClear();
+    readHistory.mockClear();
+    rate.mockClear();
+    updateApps(apps());
+    updateRing(ring());
+    updateAdapters([{ ...wifi, total: { sent: 1, recv: 2 } }]);
+    expect(readApp).not.toHaveBeenCalled();
+    expect(readHistory).not.toHaveBeenCalled();
+    expect(rate).not.toHaveBeenCalled();
+    expect(engine.adapters()[0].total.recv).toBe(2);
+
+    updateAdapters([{ ...wifi, kind: "ethernet", rate_sent: 12 }]);
+    expect(host.querySelector(".adapters .k")?.textContent).toBe("Ethernet");
+    expect(host.querySelector(".adapters .v")?.textContent).toBe("12 B/s");
+    updateRing([{ sent: 12, recv: 0 }]);
+    expect(host.querySelector(".scope-foot b:last-child")?.textContent).toBe("12 B/s");
+    updateApps([{ ...idle, rate_sent: 12 }]);
+    expect(host.querySelector(".top-row .name")?.textContent).toBe("idle");
+    updateAdapters([]);
+    expect(host.querySelector(".adapters")).toBeNull();
+  } finally {
+    dispose();
     vi.restoreAllMocks();
   }
 });

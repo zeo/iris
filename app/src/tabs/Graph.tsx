@@ -1,4 +1,5 @@
 import { createMemo, createResource, createSignal, For, Index, Show } from "solid-js";
+import { mountedList } from "../lib/mountedList";
 import { invoke } from "../lib/host";
 import { BandwidthGraph, type Sample } from "../components/BandwidthGraph";
 import { AppIcon } from "../components/AppIcon";
@@ -59,14 +60,23 @@ export function Graph() {
     const result = history();
     return result?.range === selected ? result.samples : [];
   };
-  const peak = createMemo(() => series().reduce((m, s) => Math.max(m, s.sent, s.recv), 0));
+  // Keep the chart subscribed to every frame for DPR changes, but
+  // don't rescan an identical ring or rank an unchanged compact list.
+  const samples = mountedList(series);
+  const apps = mountedList(engine.apps);
+  // Adapter totals change independently of the rates shown by these tiles.
+  const adapters = mountedList(engine.adapters, (a, b) =>
+    a.length === b.length && a.every((row, i) =>
+      row.kind === b[i].kind && row.rate_sent === b[i].rate_sent && row.rate_recv === b[i].rate_recv),
+  );
+  const peak = createMemo(() => samples().reduce((m, s) => Math.max(m, s.sent, s.recv), 0));
 
   const top = createMemo(() => {
     const limit = 6;
     const ranked: AppSample[] = [];
     // Only the six visible rows need labels. Insert after equal rates to
     // preserve engine order, just like a stable descending sort.
-    for (const app of engine.apps()) {
+    for (const app of apps()) {
       const rate = app.rate_recv + app.rate_sent;
       if (!(rate > 0)) continue;
       let rank = ranked.length;
@@ -128,9 +138,9 @@ export function Graph() {
         <b>{peak() > 0 ? rate(peak()) : "–"}</b>
       </div>
 
-      <Show when={engine.adapters().length > 0}>
+      <Show when={adapters().length > 0}>
         <div class="tiles adapters">
-          <Index each={engine.adapters()}>
+          <Index each={adapters()}>
             {(a) => (
               <div class="tile">
                 <div class="k">{adapterLabel(a().kind)}</div>

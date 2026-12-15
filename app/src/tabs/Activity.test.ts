@@ -145,3 +145,35 @@ it("requests details only for visible expanded apps and restores expansion when 
   }
   expect(activityExpanded()).toBe(false);
 });
+
+it("skips filtering and counting a shared idle list but still responds to a query and fresh data", () => {
+  const reads = vi.fn(() => 2);
+  const row: AppSample = {
+    app: "/idle", name: null, online: true, get connections() { return reads(); },
+    total: { sent: 0, recv: 0 }, rate_sent: 0, rate_recv: 0, hosts: [], processes: [],
+  };
+  const shared = [row];
+  const [apps, update] = createSignal(shared, { equals: false });
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Activity, host);
+  try {
+    expect(host.querySelector(".app-row")).not.toBeNull();
+    reads.mockClear();
+    update(shared);
+    expect(reads).not.toHaveBeenCalled();
+    const input = host.querySelector<HTMLInputElement>("input")!;
+    input.value = "editor";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(host.querySelector(".app-row")).toBeNull();
+    update([{ ...row, name: "Editor", connections: 3 }]);
+    const current = host.querySelector<HTMLTableRowElement>(".app-row")!;
+    expect(current.querySelector(".name")?.textContent).toBe("Editor");
+    expect(current.cells[6].textContent).toBe("3");
+  } finally {
+    dispose();
+    host.remove();
+    vi.restoreAllMocks();
+  }
+});

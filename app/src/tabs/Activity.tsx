@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import { Key } from "@solid-primitives/keyed";
+import { mountedList } from "../lib/mountedList";
 import { Icon } from "../components/Icon";
 import { AppIcon } from "../components/AppIcon";
 import { ConnDetails } from "../components/ConnDetails";
@@ -83,6 +84,10 @@ export function Activity() {
     }
   };
 
+  // Quiet ticks share the same compact list. Don't re-filter, sort or
+  // count it unless a row, query or display option actually changes.
+  const apps = mountedList(engine.apps);
+
   // Keep only indices into the unfiltered stream, not labels or samples.
   // If rates shuffled the input, use last tick's permutation as a sort
   // hint, breaking collation ties in the current stream's order.
@@ -91,7 +96,7 @@ export function Activity() {
     const needle = q().trim().toLowerCase();
     const f = filter();
     const so = sort();
-    const source = engine.apps();
+    const source = apps();
     const filtered: ActivityRow[] = [];
     let hasSummary = false;
     for (const s of source) {
@@ -151,7 +156,7 @@ export function Activity() {
   const summary = createMemo(() => {
     let online = 0;
     let conns = 0;
-    for (const s of engine.apps()) {
+    for (const s of apps()) {
       if (s.online) online++;
       conns += s.connections;
     }

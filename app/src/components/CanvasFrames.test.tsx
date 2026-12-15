@@ -275,3 +275,52 @@ it("reads one style declaration for a graph paint, including the idle marker", (
     dispose();
   }
 });
+
+it("reuses unchanged bitmaps during a vertical drag but honors concurrent invalidations", () => {
+  const ui = fixture(100);
+  vi.stubGlobal("innerWidth", 1024);
+  vi.stubGlobal("innerHeight", 720);
+  vi.stubGlobal("devicePixelRatio", 1);
+  const [data, setData] = createSignal([{ sent: 1, recv: 3 }, { sent: 2, recv: 5 }]);
+  const host = document.createElement("div");
+  const dispose = render(() => <><BandwidthGraph data={data} /><Sparkline data={data} /></>, host);
+  const canvases = host.querySelectorAll("canvas");
+  const resize = () => {
+    vi.stubGlobal("innerHeight", window.innerHeight + 1);
+    window.dispatchEvent(new Event("resize"));
+  };
+  const drag = (paints: number, invalidate?: () => void) => {
+    ui.draw.mockClear();
+    resize();
+    invalidate?.();
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(paints);
+  };
+  try {
+    ui.flush();
+    drag(2);
+    drag(0);
+    drag(0);
+    drag(2, () => { for (const canvas of canvases) canvas.dispatchEvent(new Event("contextrestored")); });
+    drag(0);
+    drag(2, () => { for (const canvas of canvases) canvas.width = 20; });
+    drag(2, () => vi.stubGlobal("devicePixelRatio", 1.001));
+    drag(2, () => vi.stubGlobal("innerWidth", 1025));
+    drag(2, () => ui.layout(85));
+    drag(0);
+    drag(2, () => setData([{ sent: 4, recv: 0 }, { sent: 7, recv: 5 }]));
+    ui.draw.mockClear();
+    setData([{ sent: 5, recv: 8 }, { sent: 8, recv: 7 }]);
+    resize();
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(2);
+    ui.show(false);
+    drag(0);
+    ui.show(true);
+    drag(2);
+    drag(2);
+    drag(0);
+  } finally {
+    dispose();
+  }
+});

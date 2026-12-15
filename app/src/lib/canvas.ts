@@ -66,29 +66,57 @@ export function canvasFrames(canvas: HTMLCanvasElement, paint: (force: boolean) 
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
   };
-  const request = () => {
+  // Compare consecutive resize frames only. Any pending data, theme or
+  // recovery request invalidates the comparison, even if a frame is queued.
+  let previousWidth = window.innerWidth;
+  let previous: { height: number; w: number; h: number; dpr: number; theme?: string } | undefined;
+  const unchangedHeightDrag = () => {
+    const width = window.innerWidth;
+    if (previousWidth !== width) {
+      previousWidth = width;
+      previous = undefined;
+      return false;
+    }
+    const { innerHeight: height, devicePixelRatio: dpr } = window;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    const theme = document.documentElement.dataset.theme;
+    const last = previous;
+    previous = { height, w, h, dpr, theme };
+    return last && last.height !== height &&
+      last.dpr === dpr && last.theme === theme && w > 0 && h > 0 &&
+      last.w === w && last.h === h && canvas.width === Math.trunc(w * dpr) &&
+      canvas.height === Math.trunc(h * dpr);
+  };
+  const request = (resizeOnly = false) => {
+    if (!resizeOnly) previous = undefined;
     if (document.hidden || frame !== undefined) return;
     frame = requestAnimationFrame(() => {
       frame = undefined;
       if (document.hidden) return;
       const redraw = force;
       force = false;
+      if (resizeOnly && unchangedHeightDrag()) return;
       paint(redraw);
     });
+  };
+  const resize = () => {
+    force = true;
+    request(true);
   };
   const invalidate = () => {
     force = true;
     request();
   };
   const visibility = () => (document.hidden ? cancel() : invalidate());
-  window.addEventListener("resize", invalidate);
+  window.addEventListener("resize", resize);
   canvas.addEventListener("contextrestored", invalidate);
   document.addEventListener("visibilitychange", visibility);
   onCleanup(() => {
     cancel();
-    window.removeEventListener("resize", invalidate);
+    window.removeEventListener("resize", resize);
     canvas.removeEventListener("contextrestored", invalidate);
     document.removeEventListener("visibilitychange", visibility);
   });
-  return request;
+  return () => request();
 }

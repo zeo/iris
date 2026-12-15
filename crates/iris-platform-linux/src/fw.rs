@@ -956,6 +956,7 @@ fn is_l4(proto: u8) -> bool {
 /// resolves a packet's local endpoint to the owning executable
 struct Resolver {
     cache: PidCache,
+    socket_owners: crate::proc::SocketOwners,
     by_local: HashMap<(IpAddr, u16), u32>,
     owners: HashMap<u64, u32>,
     refreshed_at: std::time::Instant,
@@ -970,6 +971,7 @@ impl Resolver {
             .unwrap_or_else(std::time::Instant::now);
         Resolver {
             cache: PidCache::new(),
+            socket_owners: crate::proc::SocketOwners::new(),
             by_local: HashMap::new(),
             owners: HashMap::new(),
             refreshed_at: stale,
@@ -995,9 +997,7 @@ impl Resolver {
         if snapshot_fresh || self.refreshed_at.elapsed() < max_age {
             return;
         }
-        self.owners = crate::proc::socket_inode_owners();
-        self.by_local = index_by_local(&sockets::dump_for_attribution());
-        self.refreshed_at = std::time::Instant::now();
+        self.read_sockets();
         if self.cache_cleared_at.elapsed() >= std::time::Duration::from_secs(30) {
             self.cache.clear();
             self.cache_cleared_at = self.refreshed_at;
@@ -1010,8 +1010,22 @@ impl Resolver {
     // attributing a held packet has to be able to look at the sockets that exist
     // right now, not only the ones the monitor saw up to a second ago.
     fn refresh_live(&mut self) {
-        self.owners = crate::proc::socket_inode_owners();
-        self.by_local = index_by_local(&sockets::dump_for_attribution());
+        self.read_sockets();
+    }
+
+    /// dump the sockets and look up the owner of each. a packet waits on this,
+    /// so an inode no holder was found for before is searched for again too:
+    /// it may be the very socket the packet came from. the owners the last
+    /// snapshot named are checked first, as they are the likeliest holders.
+    fn read_sockets(&mut self) {
+        let sockets = sockets::dump_for_attribution();
+        let owners = self.socket_owners.refresh(
+            sockets.iter().map(|socket| socket.inode as u64),
+            std::time::Duration::ZERO,
+            self.owners.values().copied(),
+        );
+        self.owners.clone_from(owners);
+        self.by_local = index_by_local(&sockets);
         self.refreshed_at = std::time::Instant::now();
     }
 

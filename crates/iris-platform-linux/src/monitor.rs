@@ -193,14 +193,21 @@ fn accounting_loop(
     let mut udp_seen: HashMap<UdpKey, Baseline> = HashMap::new();
     let mut primed = false;
     let mut udp_event_was_active = udp_events_active.load(Ordering::Relaxed);
+    let mut socket_owners = proc::SocketOwners::new();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
-        let owners = proc::socket_inode_owners();
+        // dump first, so every socket the dump lists already has its fd and
+        // the owner lookup only has to find the ones it has not seen before
         let mut socks = sockets::dump_for_attribution();
-        crate::fw::publish_attribution(&owners, &socks);
+        let owners = socket_owners.refresh(
+            socks.iter().map(|socket| socket.inode as u64),
+            proc::UNOWNED_RETRY,
+            [],
+        );
+        crate::fw::publish_attribution(owners, &socks);
         socks.retain(|socket| !socket.is_listener());
-        dns::record_sockets(&snapshots, &socks, &owners);
+        dns::record_sockets(&snapshots, &socks, owners);
 
         for event in network_events.try_iter() {
             match event {
@@ -264,7 +271,7 @@ fn accounting_loop(
         flow_owners.retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(30));
         account_tcp(
             &socks,
-            &owners,
+            owners,
             &mut tcp_seen,
             &agg,
             &cache,
@@ -272,12 +279,12 @@ fn accounting_loop(
             primed,
         );
         tcp_owners.retain(|cookie, _| tcp_seen.contains_key(cookie));
-        tcp_owners.extend(tcp_owner_map(&socks, &owners, &cache, &adapters));
+        tcp_owners.extend(tcp_owner_map(&socks, owners, &cache, &adapters));
         let event_accounted_udp = udp_events_active.load(Ordering::Relaxed);
         if !event_accounted_udp {
             account_udp(
                 &socks,
-                &owners,
+                owners,
                 &mut udp_seen,
                 &agg,
                 &cache,

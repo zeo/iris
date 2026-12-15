@@ -2,9 +2,10 @@
 //! pid index the connection enumerator and byte monitor use to attribute a
 //! kernel socket to the process that owns it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// resolves a pid to its executable image path, caching results so the hot
 /// attribution path does not readlink per socket. the cache is cleared
@@ -192,55 +193,276 @@ fn parent_pid(pid: u32) -> Option<u32> {
         .filter(|parent| *parent != 0)
 }
 
-/// index every socket inode currently held open to the pid that owns it, by
-/// walking /proc/<pid>/fd and reading the `socket:[inode]` symlinks. one pass
-/// per monitor tick keeps the socket -> process mapping the attribution needs.
-pub fn socket_inode_owners() -> HashMap<u64, u32> {
-    let mut out = HashMap::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        index_pid_sockets(pid, &mut out);
-    }
-    out
+/// how long a socket inode that no process was found holding stays out of the
+/// per-tick search. kernel-owned sockets (a WireGuard or VXLAN tunnel) and fds
+/// in flight over a unix socket have no holder in /proc, and without this one
+/// of them would force a walk of every fd on the machine every second.
+pub const UNOWNED_RETRY: Duration = Duration::from_secs(10);
+
+/// where a socket was last found open: a pid and the fd number it holds it on
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Holder {
+    pid: u32,
+    fd: u32,
 }
 
-fn index_pid_sockets(pid: u32, out: &mut HashMap<u64, u32>) {
-    let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
-    let Ok(fds) = fs::read_dir(&fd_dir) else {
-        return;
-    };
-    for fd in fds.flatten() {
-        let Ok(target) = fs::read_link(fd.path()) else {
-            continue;
-        };
-        // fd symlinks that point at a socket read as "socket:[12345]"
-        if let Some(inode) = parse_socket_inode(&target.to_string_lossy()) {
+/// the socket inode -> pid index for the sockets of one sock_diag dump, kept
+/// across refreshes.
+///
+/// the old index walked /proc/<pid>/fd for every process and readlinked every
+/// fd on every tick, which on a desktop (hundreds of processes, tens of
+/// thousands of fds, almost none of them inet sockets) was nearly all of the
+/// engine's idle CPU. this keeps the pid and fd each wanted socket was found
+/// on and confirms it with a single readlink of that fd. only a socket not
+/// seen before sends it to /proc, and then the walk starts with the processes
+/// already known to own sockets and stops as soon as every new socket has been
+/// found.
+#[derive(Default)]
+pub struct SocketOwners {
+    holders: HashMap<u64, Holder>,
+    /// inodes a walk could not find a holder for, and when it last looked
+    unowned: HashMap<u64, Instant>,
+    owners: HashMap<u64, u32>,
+    #[cfg(test)]
+    walks: u32,
+}
+
+impl SocketOwners {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// the pid holding each of `inodes`, for the inodes a holder was found for.
+    ///
+    /// an inode that an earlier walk could not find a holder for is looked for
+    /// again only once `retry_unowned` has passed since that walk; until then it
+    /// is still picked up if a walk for another socket happens to reach it.
+    /// `hints` are pids worth checking first, such as owners from a snapshot.
+    pub fn refresh(
+        &mut self,
+        inodes: impl IntoIterator<Item = u64>,
+        retry_unowned: Duration,
+        hints: impl IntoIterator<Item = u32>,
+    ) -> &HashMap<u64, u32> {
+        let now = Instant::now();
+        let mut holders = HashMap::with_capacity(self.holders.len());
+        let mut unowned = HashMap::new();
+        // inodes the walk must find before it may stop, and inodes it records
+        // if it meets them but does not search for
+        let mut wanted = HashSet::new();
+        let mut incidental = HashSet::new();
+        for inode in inodes {
+            let seen = holders.contains_key(&inode)
+                || wanted.contains(&inode)
+                || incidental.contains(&inode);
+            if inode == 0 || seen {
+                continue;
+            }
+            if let Some(holder) = self.holders.get(&inode) {
+                if fd_holds_socket(holder.pid, holder.fd, inode) {
+                    holders.insert(inode, *holder);
+                    continue;
+                }
+            }
+            match self.unowned.get(&inode) {
+                Some(&looked) if now.saturating_duration_since(looked) < retry_unowned => {
+                    unowned.insert(inode, looked);
+                    incidental.insert(inode);
+                }
+                _ => {
+                    wanted.insert(inode);
+                }
+            }
+        }
+
+        if !wanted.is_empty() {
+            #[cfg(test)]
+            {
+                self.walks += 1;
+            }
+            let mut first: Vec<u32> = hints
+                .into_iter()
+                .chain(self.holders.values().map(|holder| holder.pid))
+                .collect();
+            first.sort_unstable();
+            first.dedup();
+            let mut visit = |pid: u32| {
+                for_each_socket_fd(pid, |fd, inode| {
+                    if wanted.remove(&inode) || incidental.remove(&inode) {
+                        holders.insert(inode, Holder { pid, fd });
+                        unowned.remove(&inode);
+                    }
+                    !wanted.is_empty()
+                })
+            };
+            if first.iter().all(|&pid| visit(pid)) {
+                for_each_number(c"/proc", |pid| first.binary_search(&pid).is_ok() || visit(pid));
+            }
+            unowned.extend(wanted.into_iter().map(|inode| (inode, now)));
+        }
+
+        self.holders = holders;
+        self.unowned = unowned;
+        self.owners.clear();
+        self.owners
+            .extend(self.holders.iter().map(|(inode, holder)| (*inode, holder.pid)));
+        &self.owners
+    }
+}
+
+/// index every socket inode currently held open to the pid that owns it, by
+/// walking /proc/<pid>/fd and reading the `socket:[inode]` symlinks. the byte
+/// monitor and the verdict threads use [`SocketOwners`], which only looks up
+/// the sockets they need; this full walk is the fallback for a one-off read.
+pub fn socket_inode_owners() -> HashMap<u64, u32> {
+    let mut out = HashMap::new();
+    for_each_number(c"/proc", |pid| {
+        for_each_socket_fd(pid, |_, inode| {
             // the first pid seen owns it; a socket shared across a fork shows
             // under whichever pid /proc enumerates first, which is good enough
             // for attribution and matches how ss picks a holder
             out.entry(inode).or_insert(pid);
+            true
+        });
+        true
+    });
+    out
+}
+
+/// a NUL-terminated path built on the stack, so the per-fd work allocates nothing
+struct ProcPath {
+    buf: [u8; 64],
+}
+
+impl ProcPath {
+    fn new(args: std::fmt::Arguments) -> Option<ProcPath> {
+        use std::io::Write;
+        let mut buf = [0u8; 64];
+        let mut cursor = &mut buf[..63];
+        cursor.write_fmt(args).ok()?;
+        Some(ProcPath { buf })
+    }
+
+    fn as_ptr(&self) -> *const libc::c_char {
+        self.buf.as_ptr().cast()
+    }
+}
+
+/// whether `fd` of `pid` is still the socket `inode`: one readlink in place of
+/// a walk of every process's fds
+fn fd_holds_socket(pid: u32, fd: u32, inode: u64) -> bool {
+    let Some(path) = ProcPath::new(format_args!("/proc/{pid}/fd/{fd}")) else {
+        return false;
+    };
+    let mut link = [0u8; 64];
+    // SAFETY: path is NUL-terminated and link is a writable buffer of the given length
+    let len = unsafe { libc::readlink(path.as_ptr(), link.as_mut_ptr().cast(), link.len()) };
+    len > 0 && parse_socket_inode(&link[..len as usize]) == Some(inode)
+}
+
+/// call `visit(fd, inode)` for each socket fd `pid` holds, until it returns
+/// false. returns false if the visit stopped the walk early.
+fn for_each_socket_fd(pid: u32, mut visit: impl FnMut(u32, u64) -> bool) -> bool {
+    let Some(path) = ProcPath::new(format_args!("/proc/{pid}/fd")) else {
+        return true;
+    };
+    let Some(dir) = Dir::open(path.as_ptr()) else {
+        return true;
+    };
+    let mut link = [0u8; 64];
+    while let Some(name) = dir.next_name() {
+        let Some(fd) = parse_number(name.to_bytes()) else {
+            continue;
+        };
+        // SAFETY: the directory stream is open, name is NUL-terminated and link
+        // is a writable buffer of the given length
+        let len = unsafe {
+            libc::readlinkat(dir.fd(), name.as_ptr(), link.as_mut_ptr().cast(), link.len())
+        };
+        if len <= 0 {
+            continue;
+        }
+        // fd symlinks that point at a socket read as "socket:[12345]"
+        if let Some(inode) = parse_socket_inode(&link[..len as usize]) {
+            if !visit(fd, inode) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// call `visit` with each numeric entry of a directory, until it returns false
+fn for_each_number(path: &std::ffi::CStr, mut visit: impl FnMut(u32) -> bool) {
+    let Some(dir) = Dir::open(path.as_ptr()) else {
+        return;
+    };
+    while let Some(name) = dir.next_name() {
+        if let Some(number) = parse_number(name.to_bytes()) {
+            if !visit(number) {
+                return;
+            }
         }
     }
 }
 
-fn parse_socket_inode(link: &str) -> Option<u64> {
-    let rest = link.strip_prefix("socket:[")?;
-    let num = rest.strip_suffix(']')?;
-    num.parse().ok()
+/// an open directory stream, read without allocating per entry
+struct Dir(*mut libc::DIR);
+
+impl Dir {
+    fn open(path: *const libc::c_char) -> Option<Dir> {
+        // SAFETY: the caller passes a NUL-terminated path
+        let dir = unsafe { libc::opendir(path) };
+        (!dir.is_null()).then_some(Dir(dir))
+    }
+
+    fn fd(&self) -> libc::c_int {
+        // SAFETY: the stream is open until drop
+        unsafe { libc::dirfd(self.0) }
+    }
+
+    /// the next entry's name; it stays valid until the next call
+    fn next_name(&self) -> Option<&std::ffi::CStr> {
+        // SAFETY: the stream is open until drop, and the entry readdir returns
+        // stays valid until the next readdir on the same stream, which needs
+        // this borrow to end first
+        unsafe {
+            let entry = libc::readdir(self.0);
+            (!entry.is_null()).then(|| std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()))
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // SAFETY: the stream was opened by opendir and is closed only here
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// a plain decimal number, as in a /proc pid or fd entry; "." and ".." are not
+fn parse_number<T: std::str::FromStr>(digits: &[u8]) -> Option<T> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+fn parse_socket_inode(link: &[u8]) -> Option<u64> {
+    let rest = link.strip_prefix(b"socket:[")?;
+    let num = rest.strip_suffix(b"]")?;
+    parse_number(num)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         appimage_from_environ, appimage_mount, is_webkit_helper, mountinfo_declares_fuse_mount,
-        PidCache,
+        parse_number, parse_socket_inode, socket_inode_owners, PidCache, SocketOwners,
+        UNOWNED_RETRY,
     };
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
     use std::cell::Cell;
     use std::path::Path;
 
@@ -327,5 +549,79 @@ mod tests {
         assert!(!is_webkit_helper(Path::new(
             "/usr/libexec/webkit2gtk-4.1/MiniBrowser"
         )));
+    }
+
+    fn inode_of(fd: &impl AsRawFd) -> u64 {
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+        parse_socket_inode(link.to_string_lossy().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn parses_socket_links_and_proc_numbers() {
+        assert_eq!(parse_socket_inode(b"socket:[12345]"), Some(12345));
+        assert_eq!(parse_socket_inode(b"pipe:[12345]"), None);
+        assert_eq!(parse_socket_inode(b"socket:[]"), None);
+        assert_eq!(parse_socket_inode(b"socket:[+1]"), None);
+        assert_eq!(parse_number::<u32>(b"4242"), Some(4242));
+        assert_eq!(parse_number::<u32>(b"."), None);
+        assert_eq!(parse_number::<u32>(b"self"), None);
+    }
+
+    #[test]
+    fn finds_a_new_socket_then_confirms_it_without_walking_proc() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inode = inode_of(&socket);
+        let pid = std::process::id();
+        let mut owners = SocketOwners::new();
+
+        assert_eq!(owners.refresh([inode], UNOWNED_RETRY, []).get(&inode), Some(&pid));
+        assert_eq!(owners.walks, 1);
+        assert_eq!(owners.refresh([inode], UNOWNED_RETRY, []).get(&inode), Some(&pid));
+        assert_eq!(owners.walks, 1);
+        // the full walk agrees on the holder
+        assert_eq!(socket_inode_owners().get(&inode), Some(&pid));
+    }
+
+    #[test]
+    fn follows_a_socket_to_its_new_fd() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inode = inode_of(&socket);
+        let mut owners = SocketOwners::new();
+        owners.refresh([inode], UNOWNED_RETRY, []);
+        let moved = socket.try_clone().unwrap();
+        drop(socket);
+
+        assert_eq!(
+            owners.refresh([inode], UNOWNED_RETRY, []).get(&inode),
+            Some(&std::process::id())
+        );
+        assert_eq!(owners.walks, 2);
+        assert_eq!(inode_of(&moved), inode);
+    }
+
+    #[test]
+    fn waits_before_searching_again_for_a_socket_nobody_holds() {
+        // no process holds an inode this large; a kernel-owned tunnel socket
+        // looks the same to the walk
+        let nobody = u64::from(u32::MAX) + 7;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inode = inode_of(&socket);
+        let mut owners = SocketOwners::new();
+
+        assert!(owners.refresh([nobody], UNOWNED_RETRY, []).is_empty());
+        assert_eq!(owners.walks, 1);
+        assert!(owners.refresh([nobody], UNOWNED_RETRY, []).is_empty());
+        assert_eq!(owners.walks, 1);
+        // a new socket still gets a walk, and the walk does not run to the end
+        // of /proc for the unowned one
+        assert_eq!(owners.refresh([nobody, inode], UNOWNED_RETRY, []).len(), 1);
+        assert_eq!(owners.walks, 2);
+        // a caller that cannot wait searches again every time
+        assert_eq!(owners.refresh([nobody, inode], Duration::ZERO, []).len(), 1);
+        assert_eq!(owners.walks, 3);
+        // and a closed socket drops out of the index
+        assert!(owners.refresh([nobody], Duration::ZERO, []).is_empty());
+        assert!(owners.holders.is_empty());
+        assert_eq!(owners.unowned.len(), 1);
     }
 }

@@ -366,6 +366,30 @@ fn write_addr(dst: &mut [u8], ip: IpAddr) {
 mod tests {
     use super::*;
 
+    // a dump of this many sockets spans many reply datagrams, each of which
+    // must fit the 32 KB receive buffer whole for every socket to come back
+    #[test]
+    fn a_dump_spanning_many_replies_lists_every_socket() {
+        let listeners: Vec<_> = (0..400)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let udp: Vec<_> = (0..200)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let dumped = dump_for_attribution();
+        let listed = |protocol: Protocol, port: u16| {
+            dumped
+                .iter()
+                .any(|socket| socket.protocol == protocol && socket.local.1 == port)
+        };
+        for listener in &listeners {
+            assert!(listed(Protocol::Tcp, listener.local_addr().unwrap().port()));
+        }
+        for socket in &udp {
+            assert!(listed(Protocol::Udp, socket.local_addr().unwrap().port()));
+        }
+    }
+
     #[test]
     fn activity_dump_excludes_listeners() {
         assert_eq!(tcp_states() & (1 << TCP_LISTEN), 0);

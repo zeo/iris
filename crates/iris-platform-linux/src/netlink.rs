@@ -15,6 +15,9 @@ pub const NLM_F_REQUEST: u16 = 0x001;
 pub const NLM_F_ACK: u16 = 0x004;
 pub const NLM_F_DUMP: u16 = 0x300;
 
+/// the receive buffer for a dump reply; see `recv_dump`
+const DUMP_BUFFER: usize = 32 * 1024;
+
 /// round a length up to the netlink 4-byte alignment
 pub const fn align4(len: usize) -> usize {
     (len + 3) & !3
@@ -110,7 +113,12 @@ impl NlSocket {
     /// read the multipart reply, calling `visit(msg_type, payload)` for each
     /// data message. stops at NLMSG_DONE; surfaces an NLMSG_ERROR as an Err.
     pub fn recv_dump<F: FnMut(u16, &[u8])>(&self, mut visit: F) -> io::Result<()> {
-        let mut buf = vec![0u8; 256 * 1024];
+        // a dump reply never comes in a datagram over 32 KB: the kernel sizes
+        // each one from the reader's last buffer, capped at 32 KB, for the
+        // sock_diag and conntrack dumps read here (neither asks for more). so
+        // a dump zeroes 32 KB rather than 256 KB, and the allocator of each
+        // thread that dumps keeps 32 KB of it resident rather than 256 KB
+        let mut buf = vec![0u8; DUMP_BUFFER];
         loop {
             let len = self.recv(&mut buf)?;
             if len == 0 {

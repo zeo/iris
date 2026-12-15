@@ -157,6 +157,28 @@ it("reuses only identical quiet plots, never a spike or the no-signal marker", (
   }
 });
 
+it("paints a growing silent window once per chart and redraws when a packet arrives", () => {
+  const ui = fixture(100);
+  const silence = { sent: 0, recv: 0 };
+  const [data, setData] = createSignal<Sample[]>([silence]);
+  const host = document.createElement("div");
+  const dispose = render(() => <><BandwidthGraph data={data} /><Sparkline data={data} /></>, host);
+  try {
+    ui.flush(); // the single-sample no-signal marker
+    ui.draw.mockClear();
+    for (let n = 2; n <= 300; n++) {
+      setData(Array<Sample>(n).fill(silence));
+      ui.flush();
+    }
+    expect(ui.draw).toHaveBeenCalledTimes(2);
+    setData([...data().slice(1), { sent: 1, recv: 0 }]);
+    ui.flush();
+    expect(ui.draw).toHaveBeenCalledTimes(4);
+  } finally {
+    dispose();
+  }
+});
+
 it("repaints quiet canvases on theme, scale, bitmap reset, visibility and context recovery", () => {
   const ui = fixture(100);
   const quiet = [{ sent: 0, recv: 0 }, { sent: 0, recv: 0 }];

@@ -20,7 +20,8 @@ function idle(samples: Sample[]) {
   return true;
 }
 
-// A full, quiet ring advances every second but plots the same lines.
+// Every quiet window with at least two samples plots the same flat lines.
+// Also reuse them while the live ring fills. A shorter series resets it.
 // Remember only the geometry and theme, never a caller's sample array.
 export function skipQuietFrame(canvas: HTMLCanvasElement) {
   let last: { n: number; w: number; h: number; dpr: number; theme?: string } | undefined;
@@ -31,9 +32,12 @@ export function skipQuietFrame(canvas: HTMLCanvasElement) {
     if (n >= 2 && idle(samples)) {
       const theme = document.documentElement.dataset.theme;
       if (
-        !force && !resized && last?.n === n && last.w === w && last.h === h &&
+        !force && !resized && last && n >= last.n && last.w === w && last.h === h &&
         last.dpr === dpr && last.theme === theme
-      ) return true;
+      ) {
+        last.n = n;
+        return true;
+      }
       last = { n, w, h, dpr, theme };
     } else {
       last = undefined;

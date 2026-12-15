@@ -65,8 +65,72 @@ struct VerdictShared {
     rules: Arc<Mutex<RuleMap>>,
     resolver: Arc<Mutex<Resolver>>,
     revision: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     ready_workers: Arc<AtomicU8>,
+}
+
+/// tells the verdict threads to finish. an idle thread sleeps in poll on its
+/// queue with no timeout, so stopping also signals an eventfd it polls beside
+/// the queue, instead of every thread waking 40 times a second to check a flag.
+struct Stop {
+    requested: AtomicBool,
+    wake: std::os::fd::OwnedFd,
+}
+
+impl Stop {
+    fn new() -> std::io::Result<Stop> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: eventfd takes no pointers; a valid fd is owned from here on
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Stop {
+            requested: AtomicBool::new(false),
+            // SAFETY: fd was just returned by eventfd and nothing else owns it
+            wake: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn request(&self) {
+        use std::os::fd::AsRawFd;
+        self.requested.store(true, Ordering::Release);
+        let one = 1u64;
+        // SAFETY: writes 8 bytes from a live u64 to an fd this struct owns. the
+        // counter stays readable once set, so every thread polling it wakes
+        unsafe { libc::write(self.wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
+    }
+
+    /// wait until the queue is readable, a stop is requested, or `timeout`
+    /// passes. None waits for one of the first two
+    fn wait_readable(
+        &self,
+        queue: &impl std::os::fd::AsRawFd,
+        timeout: Option<std::time::Duration>,
+    ) {
+        use std::os::fd::AsRawFd;
+        let mut fds = [
+            libc::pollfd {
+                fd: queue.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout = timeout.map_or(-1, |timeout| {
+            i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX)
+        });
+        // SAFETY: fds is a live array of two pollfd and its length is passed
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+    }
 }
 
 /// one enforced rule: which action applies to an app in a direction
@@ -191,7 +255,7 @@ pub struct PendingConnection {
 pub struct Wfp {
     rules: Arc<Mutex<RuleMap>>,
     revision: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     ready_workers: Arc<AtomicU8>,
     threads: Vec<std::thread::JoinHandle<()>>,
     next_id: AtomicU64,
@@ -211,7 +275,9 @@ impl Wfp {
         let rules = Arc::new(Mutex::new(RuleMap::default()));
         let resolver = Arc::new(Mutex::new(Resolver::new()));
         let revision = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new().map_err(|e| {
+            EngineError::Os(format!("cannot create verdict wake event: {e}"))
+        })?);
         let ready_workers = Arc::new(AtomicU8::new(0));
         let mut threads = Vec::new();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -252,11 +318,11 @@ impl Wfp {
             match ready_rx.recv() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    stop.store(true, Ordering::Release);
+                    stop.request();
                     return Err(EngineError::Os(e));
                 }
                 Err(e) => {
-                    stop.store(true, Ordering::Release);
+                    stop.request();
                     return Err(EngineError::Os(format!(
                         "verdict worker stopped during startup: {e}"
                     )));
@@ -414,9 +480,10 @@ impl Wfp {
 
 impl Drop for Wfp {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.request();
         remove_table();
-        // the verdict threads poll stop between reads and exit within one poll; detach so drop never waits
+        // the stop wakes the verdict threads out of their poll and they exit;
+        // detach so drop never waits
         self.threads.clear();
     }
 }
@@ -537,7 +604,7 @@ fn verdict_loop(
     let mut seen_revision = revision.load(Ordering::Acquire);
     let mut next_held_scan = std::time::Instant::now();
     tracing::info!("firewall verdict thread on queue {queue} ready");
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.requested() {
         let now = std::time::Instant::now();
         if !unresolved.is_empty() && now >= next_resolve {
             let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
@@ -671,7 +738,12 @@ fn verdict_loop(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                // the queue is drained. packets still waiting on an owner or a
+                // prompt answer are looked at again every 25 ms as before; with
+                // none, sleep until a packet or a stop arrives
+                let waiting = !held.is_empty() || !unresolved.is_empty();
+                let recheck = waiting.then_some(std::time::Duration::from_millis(25));
+                stop.wait_readable(&nfq, recheck);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
@@ -1056,13 +1128,13 @@ impl Resolver {
 mod packet_tests {
     use super::{
         attribution_timeout_verdict, index_by_local, parse_tuple, publish_attribution, ruleset,
-        table_script, Enforce, Outcome, Resolver, RuleMap, QUEUE_IN, QUEUE_OUT,
+        table_script, Enforce, Outcome, Resolver, RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
     };
     use crate::sockets::SockInfo;
     use iris_core::{AppId, Direction, Endpoint, FirewallMode, Protocol, RuleScope};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::Duration;
 
@@ -1229,4 +1301,35 @@ mod packet_tests {
         assert_eq!(resolver.inode_for(("2001:db8::1".parse().unwrap(), 5000)), None);
     }
 
+    #[test]
+    fn an_idle_verdict_wait_ends_on_a_packet_or_a_stop() {
+        use std::os::unix::net::UnixDatagram;
+        use std::time::Instant;
+        let stop = Arc::new(Stop::new().unwrap());
+        let (queue, peer) = UnixDatagram::pair().unwrap();
+
+        let started = Instant::now();
+        stop.wait_readable(&queue, Some(Duration::from_millis(20)));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        peer.send(b"packet").unwrap();
+        let started = Instant::now();
+        stop.wait_readable(&queue, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        queue.recv(&mut [0; 16]).unwrap();
+
+        let waiter = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                stop.wait_readable(&queue, None);
+                stop.requested()
+            })
+        };
+        thread::sleep(Duration::from_millis(20));
+        stop.request();
+        assert!(waiter.join().unwrap());
+        // a stop stays signalled for every later wait
+        let (queue, _peer) = UnixDatagram::pair().unwrap();
+        stop.wait_readable(&queue, None);
+    }
 }

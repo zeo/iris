@@ -5,7 +5,7 @@ use crate::proc;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
@@ -16,6 +16,8 @@ const PERF_SAMPLE_TID: u64 = 1 << 1;
 const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const DATA_PAGES: usize = 8;
+// perf_event_attr flag bit: wake readers by bytes written, not by sample count
+const PERF_ATTR_WATERMARK: u64 = 1 << 14;
 // _IOW('$', 6, char *) in the generic ioctl encoding (x86, arm, riscv, ...)
 const PERF_EVENT_IOC_SET_FILTER: libc::c_ulong = (1 << 30)
     | ((std::mem::size_of::<*const libc::c_char>() as libc::c_ulong) << 16)
@@ -56,7 +58,6 @@ pub struct DatagramBytes {
 pub struct OwnerListener {
     rings: Vec<PerfRing>,
     fields: Fields,
-    polls: Vec<libc::pollfd>,
 }
 
 impl OwnerListener {
@@ -71,7 +72,7 @@ impl OwnerListener {
         let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as i32;
         let mut rings = Vec::new();
         for cpu in 0..cpus {
-            if let Ok(ring) = PerfRing::open(id, cpu, OWNER_FILTERS) {
+            if let Ok(ring) = PerfRing::open(id, cpu, OWNER_FILTERS, Wakeup::EachSample) {
                 rings.push(ring);
             }
         }
@@ -81,35 +82,16 @@ impl OwnerListener {
                 "cannot open the TCP state tracepoint on any CPU",
             ));
         }
-        let polls = rings
-            .iter()
-            .map(|ring| libc::pollfd {
-                fd: ring.fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        Ok(Self {
-            rings,
-            fields,
-            polls,
-        })
+        Ok(Self { rings, fields })
     }
 
-    pub fn receive(&mut self, timeout_ms: i32, owners: &mut Vec<FlowOwner>) -> io::Result<()> {
-        let result = unsafe {
-            libc::poll(
-                self.polls.as_mut_ptr(),
-                self.polls.len() as libc::nfds_t,
-                timeout_ms,
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if result == 0 {
-            return Ok(());
-        }
+    /// the ring fds, readable once a sample arrives
+    pub fn fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.rings.iter().map(|ring| ring.fd.as_raw_fd())
+    }
+
+    /// read every waiting sample without blocking
+    pub fn drain(&mut self, owners: &mut Vec<FlowOwner>) {
         for ring in &mut self.rings {
             ring.drain(|sample| {
                 let Some((pid, raw)) = parse_sample(sample) else {
@@ -124,7 +106,6 @@ impl OwnerListener {
                 owners.push(FlowOwner { key, pid, path });
             });
         }
-        Ok(())
     }
 }
 
@@ -133,7 +114,6 @@ pub struct DatagramListener {
     exec_rings: Vec<PerfRing>,
     exec_fields: ExecFields,
     exec_paths: HashMap<u32, (String, Instant)>,
-    polls: Vec<libc::pollfd>,
 }
 
 impl DatagramListener {
@@ -144,41 +124,30 @@ impl DatagramListener {
         let exec = root.join("events/sched/sched_process_exec");
         let exec_id = read_event_id(&exec)?;
         let exec_fields = ExecFields::parse(&std::fs::read_to_string(exec.join("format"))?)?;
-        let exec_rings = open_event_rings(exec_id, &[])?;
-        let polls = rings
-            .iter()
-            .map(|source| source.ring.fd.as_raw_fd())
-            .chain(exec_rings.iter().map(|ring| ring.fd.as_raw_fd()))
-            .map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
+        // exec paths only matter once a datagram needs one, so their rings
+        // wake the reader only when half full rather than on every exec
+        let exec_rings = open_event_rings(exec_id, &[], Wakeup::HalfRing)?;
         Ok(Self {
             rings,
             exec_rings,
             exec_fields,
             exec_paths: HashMap::new(),
-            polls,
         })
     }
 
-    pub fn receive(&mut self, timeout_ms: i32, bytes: &mut Vec<DatagramBytes>) -> io::Result<()> {
-        let result = unsafe {
-            libc::poll(
-                self.polls.as_mut_ptr(),
-                self.polls.len() as libc::nfds_t,
-                timeout_ms,
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if result == 0 {
-            return Ok(());
-        }
+    /// the datagram ring fds, readable from their first waiting sample
+    pub fn datagram_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.rings.iter().map(|source| source.ring.fd.as_raw_fd())
+    }
 
+    /// the exec ring fds, readable once a ring is half full
+    pub fn exec_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.exec_rings.iter().map(|ring| ring.fd.as_raw_fd())
+    }
+
+    /// read every waiting sample without blocking; true when any datagram
+    /// sample was waiting
+    pub fn drain(&mut self, bytes: &mut Vec<DatagramBytes>) -> bool {
         for ring in &mut self.exec_rings {
             ring.drain(|sample| {
                 if let Some((pid, path)) = self.exec_fields.path(sample) {
@@ -190,8 +159,9 @@ impl DatagramListener {
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(30));
 
         let mut totals: HashMap<u32, (String, u64, u64)> = HashMap::new();
+        let mut samples = 0;
         for source in &mut self.rings {
-            source.ring.drain(|sample| {
+            samples += source.ring.drain(|sample| {
                 let Some((pid, raw)) = parse_sample(sample) else {
                     return;
                 };
@@ -224,7 +194,7 @@ impl DatagramListener {
                     recv,
                 }),
         );
-        Ok(())
+        samples > 0
     }
 }
 
@@ -239,7 +209,7 @@ fn open_datagram_rings(name: &str, sent: bool) -> io::Result<Vec<DatagramRing>> 
     let event = root.join("events/sock").join(name);
     let id = read_event_id(&event)?;
     let fields = LengthFields::parse(&std::fs::read_to_string(event.join("format"))?)?;
-    Ok(open_event_rings(id, DATAGRAM_FILTERS)?
+    Ok(open_event_rings(id, DATAGRAM_FILTERS, Wakeup::EachSample)?
         .into_iter()
         .map(|ring| DatagramRing { ring, fields, sent })
         .collect())
@@ -252,10 +222,10 @@ fn read_event_id(event: &Path) -> io::Result<u64> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn open_event_rings(id: u64, filters: &[&str]) -> io::Result<Vec<PerfRing>> {
+fn open_event_rings(id: u64, filters: &[&str], wakeup: Wakeup) -> io::Result<Vec<PerfRing>> {
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as i32;
     let rings = (0..cpus)
-        .filter_map(|cpu| PerfRing::open(id, cpu, filters).ok())
+        .filter_map(|cpu| PerfRing::open(id, cpu, filters, wakeup).ok())
         .collect::<Vec<_>>();
     if rings.is_empty() {
         return Err(io::Error::new(
@@ -290,6 +260,13 @@ struct PerfEventAttr {
     config1: u64,
 }
 
+/// when a ring's fd polls readable
+#[derive(Clone, Copy)]
+enum Wakeup {
+    EachSample,
+    HalfRing,
+}
+
 struct PerfRing {
     fd: OwnedFd,
     mapping: *mut u8,
@@ -300,14 +277,21 @@ struct PerfRing {
 }
 
 impl PerfRing {
-    fn open(event_id: u64, cpu: i32, filters: &[&str]) -> io::Result<Self> {
+    fn open(event_id: u64, cpu: i32, filters: &[&str], wakeup: Wakeup) -> io::Result<Self> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let (flags, wakeup_events) = match wakeup {
+            Wakeup::EachSample => (0, 1),
+            // wakeup_watermark shares wakeup_events' field: a byte count
+            Wakeup::HalfRing => (PERF_ATTR_WATERMARK, (page * DATA_PAGES / 2) as u32),
+        };
         let attr = PerfEventAttr {
             kind: PERF_TYPE_TRACEPOINT,
             size: 64,
             config: event_id,
             sample_period: 1,
             sample_type: PERF_SAMPLE_TID | PERF_SAMPLE_RAW,
-            wakeup_events: 1,
+            flags,
+            wakeup_events,
             ..PerfEventAttr::default()
         };
         let raw = unsafe {
@@ -325,7 +309,6 @@ impl PerfRing {
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         set_filter(&fd, filters);
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let mapping_len = page * (1 + DATA_PAGES);
         let mapping = unsafe {
             libc::mmap(
@@ -363,10 +346,12 @@ impl PerfRing {
         })
     }
 
-    fn drain(&mut self, mut visit: impl FnMut(&[u8])) {
+    /// visit every waiting sample and return how many records were read
+    fn drain(&mut self, mut visit: impl FnMut(&[u8])) -> usize {
         let head = unsafe { read_u64(self.mapping.add(1024)) };
         fence(Ordering::Acquire);
         let mut tail = unsafe { read_u64(self.mapping.add(1032)) };
+        let mut records = 0;
         while tail < head {
             let mut header = [0u8; 8];
             self.copy_from_ring(tail as usize, &mut header);
@@ -384,9 +369,11 @@ impl PerfRing {
             }
             self.scratch = record;
             tail += size as u64;
+            records += 1;
         }
         fence(Ordering::Release);
         unsafe { write_u64(self.mapping.add(1032), tail) };
+        records
     }
 
     fn copy_from_ring(&self, absolute: usize, destination: &mut [u8]) {
@@ -700,7 +687,8 @@ mod tests {
         let (mut sent, mut recv) = (0, 0);
         for _ in 0..20 {
             let mut bytes = Vec::new();
-            listener.receive(50, &mut bytes).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            listener.drain(&mut bytes);
             for total in bytes.iter().filter(|total| total.pid == pid) {
                 sent += total.sent;
                 recv += total.recv;

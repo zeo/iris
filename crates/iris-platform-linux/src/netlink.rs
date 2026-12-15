@@ -103,7 +103,7 @@ impl NlSocket {
         Ok(n as usize)
     }
 
-    fn raw(&self) -> RawFd {
+    pub(crate) fn raw(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 

@@ -22,6 +22,7 @@ use crate::trace::{DatagramBytes, DatagramListener, FlowKey, FlowOwner, OwnerLis
 use iris_core::{AdapterKind, Aggregator, Direction, Endpoint, Protocol};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,6 +30,8 @@ use std::time::Duration;
 
 pub struct Monitor {
     stop: Arc<AtomicBool>,
+    // wakes threads that block until an event arrives, so a stop never waits
+    wake: Option<Arc<OwnedFd>>,
     threads: Vec<JoinHandle<()>>,
     cache: Arc<Mutex<PidCache>>,
     adapters: Arc<AdapterMap>,
@@ -52,6 +55,10 @@ struct AccountingShared {
 impl Monitor {
     pub fn start(agg: Arc<Mutex<Aggregator>>, dns_map: DnsMap) -> anyhow::Result<Monitor> {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = stop_eventfd()
+            .inspect_err(|error| tracing::warn!("network events fall back to polling: {error}"))
+            .ok()
+            .map(Arc::new);
         let cache = Arc::new(Mutex::new(PidCache::new()));
         let adapters = Arc::new(AdapterMap::new());
         let recent_flows = Arc::new(Mutex::new(Vec::new()));
@@ -77,6 +84,7 @@ impl Monitor {
         let udp_events_active = Arc::new(AtomicBool::new(datagram_listener.is_some()));
         if close_listener.is_some() || owner_listener.is_some() || datagram_listener.is_some() {
             let stop = stop.clone();
+            let wake = wake.clone();
             let udp_events_active = udp_events_active.clone();
             threads.push(
                 std::thread::Builder::new()
@@ -84,6 +92,7 @@ impl Monitor {
                     .spawn(move || {
                         network_event_loop(
                             stop,
+                            wake,
                             owner_listener,
                             close_listener,
                             datagram_listener,
@@ -124,6 +133,7 @@ impl Monitor {
         tracing::info!("byte monitor running");
         Ok(Monitor {
             stop,
+            wake,
             threads,
             cache,
             adapters,
@@ -151,7 +161,7 @@ impl Monitor {
     }
 
     pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         for t in std::mem::take(&mut self.threads) {
             let _ = t.join();
         }
@@ -160,8 +170,30 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
     }
+}
+
+impl Monitor {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(wake) = &self.wake {
+            let one = 1u64;
+            // SAFETY: writes 8 bytes from a live u64 to an eventfd this monitor
+            // owns. the counter stays readable, so every waiting thread wakes
+            unsafe { libc::write(wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        }
+    }
+}
+
+fn stop_eventfd() -> std::io::Result<OwnedFd> {
+    // SAFETY: eventfd takes no pointers; a valid fd is owned from here on
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was just returned by eventfd and nothing else owns it
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// per-socket byte baseline kept between polls, so a socket's cumulative
@@ -414,6 +446,7 @@ enum NetworkEvent {
 
 fn network_event_loop(
     stop: Arc<AtomicBool>,
+    wake: Option<Arc<OwnedFd>>,
     mut owners: Option<OwnerListener>,
     mut closes: Option<sockets::DestroyListener>,
     mut datagrams: Option<DatagramListener>,
@@ -423,17 +456,77 @@ fn network_event_loop(
     let mut found_owners = Vec::new();
     let mut closed = Vec::new();
     let mut bytes = Vec::new();
+    let mut polls: Vec<libc::pollfd> = Vec::new();
+    // while datagrams flow they are read in 100 ms batches, as before; once a
+    // batch comes back empty the thread sleeps until the next one arrives, a
+    // short connection changes state, a socket closes or the monitor stops
+    let mut datagrams_flowing = false;
     while !stop.load(Ordering::Relaxed) {
-        let mut waited = false;
-        if let Some(listener) = owners.as_mut() {
-            match listener.receive(100, &mut found_owners) {
-                Ok(()) => waited = true,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    tracing::warn!("short TCP attribution stopped: {error}");
-                    owners = None;
-                }
+        if owners.is_none() && closes.is_none() && datagrams.is_none() {
+            break;
+        }
+        polls.clear();
+        let pollfd = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if let Some(wake) = &wake {
+            polls.push(pollfd(wake.as_raw_fd()));
+        }
+        let first_listener = polls.len();
+        if let Some(listener) = &owners {
+            polls.extend(listener.fds().map(pollfd));
+        }
+        let owner_polls = first_listener..polls.len();
+        if let Some(listener) = &closes {
+            polls.push(pollfd(listener.fd()));
+        }
+        let close_polls = owner_polls.end..polls.len();
+        if let Some(listener) = &datagrams {
+            polls.extend(listener.exec_fds().map(pollfd));
+            if !datagrams_flowing {
+                polls.extend(listener.datagram_fds().map(pollfd));
             }
+        }
+        let datagram_polls = close_polls.end..polls.len();
+        let timeout = if datagrams_flowing || wake.is_none() {
+            100
+        } else {
+            -1
+        };
+        // SAFETY: polls is a live array of pollfd and its length is passed
+        let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                tracing::warn!("network event wait failed: {error}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            continue;
+        }
+        // a listener whose fd reports an error would wake this loop forever
+        let failed = |range: std::ops::Range<usize>| {
+            polls[range]
+                .iter()
+                .any(|poll| poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+        };
+        if failed(owner_polls) {
+            tracing::warn!("short TCP attribution stopped: its tracepoint failed");
+            owners = None;
+        }
+        if failed(close_polls) && closes.is_some() {
+            tracing::warn!("TCP close accounting stopped: its subscription failed");
+            closes = None;
+        }
+        if failed(datagram_polls) {
+            tracing::warn!("event-backed UDP accounting stopped: its tracepoint failed");
+            datagrams = None;
+            udp_events_active.store(false, Ordering::Relaxed);
+        }
+
+        if let Some(listener) = owners.as_mut() {
+            listener.drain(&mut found_owners);
         }
         for owner in found_owners.drain(..) {
             if sender.send(NetworkEvent::Owner(owner)).is_err() {
@@ -442,15 +535,7 @@ fn network_event_loop(
         }
 
         if let Some(listener) = datagrams.as_mut() {
-            match listener.receive(if waited { 0 } else { 100 }, &mut bytes) {
-                Ok(()) => waited = true,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    tracing::warn!("event-backed UDP accounting stopped: {error}");
-                    datagrams = None;
-                    udp_events_active.store(false, Ordering::Relaxed);
-                }
-            }
+            datagrams_flowing = listener.drain(&mut bytes);
         }
         for datagram in bytes.drain(..) {
             if sender.send(NetworkEvent::Datagram(datagram)).is_err() {
@@ -475,13 +560,6 @@ fn network_event_loop(
                     break;
                 }
             }
-        }
-        if !waited {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        if owners.is_none() && closes.is_none() && datagrams.is_none() {
-            udp_events_active.store(false, Ordering::Relaxed);
-            return;
         }
     }
     udp_events_active.store(false, Ordering::Relaxed);
@@ -887,6 +965,49 @@ fn read_name(msg: &[u8], mut off: usize) -> (Option<String>, usize) {
 mod tests {
     use super::*;
     use iris_core::{AdapterKind, Protocol};
+
+    // needs the privilege to join the sock_diag destroy group, so it passes
+    // trivially where that is refused (unprivileged CI). the loop blocks with
+    // no timeout, so a close must wake it, and so must a stop
+    #[test]
+    fn event_loop_wakes_for_a_close_and_for_a_stop() {
+        let Ok(closes) = sockets::DestroyListener::open() else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(stop_eventfd().unwrap());
+        let (sender, events) = std::sync::mpsc::channel();
+        let thread = {
+            let (stop, wake) = (stop.clone(), wake.clone());
+            std::thread::spawn(move || {
+                let udp = Arc::new(AtomicBool::new(false));
+                network_event_loop(stop, Some(wake), None, Some(closes), None, udp, sender)
+            })
+        };
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let local = client.local_addr().unwrap();
+        let (accepted, _) = server.accept().unwrap();
+        drop(client);
+        drop(accepted);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let closed = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match events.recv_timeout(left) {
+                Ok(NetworkEvent::Closed(socket)) if socket.local.1 == local.port() => break true,
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        };
+        assert!(closed, "no close event for the test connection");
+
+        let started = std::time::Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        let one = 1u64;
+        unsafe { libc::write(wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn closed_socket_adds_bytes_after_the_last_poll() {

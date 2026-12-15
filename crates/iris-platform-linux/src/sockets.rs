@@ -238,6 +238,11 @@ impl DestroyListener {
         })
     }
 
+    /// the subscription's fd, readable once a close is waiting
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        self.socket.raw()
+    }
+
     pub fn receive(&mut self, out: &mut Vec<SockInfo>) -> std::io::Result<()> {
         self.socket
             .recv_messages(&mut self.buffer, |msg_type, payload| {

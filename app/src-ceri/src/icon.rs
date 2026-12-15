@@ -2,14 +2,39 @@
 //! URI. runs in the unprivileged UI process. results are cached on the frontend,
 //! so visible rows share a read and recently used icons can be reused.
 
+#[cfg(any(windows, target_os = "linux"))]
+const PNG_PREFIX: &str = "data:image/png;base64,";
+
+/// Append to one pre-sized URI rather than retaining a second base64 buffer.
+#[cfg(any(windows, target_os = "linux"))]
+fn icon_uri(bytes: &[u8], prefix: &str) -> Option<String> {
+    use base64::Engine;
+    let encoded = base64::encoded_len(bytes.len(), true)?;
+    let mut uri = String::with_capacity(prefix.len().checked_add(encoded)?);
+    uri.push_str(prefix);
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+    Some(uri)
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn icon_uris_keep_mime_padding_and_large_payloads() {
+    use base64::Engine;
+    for prefix in [PNG_PREFIX, "data:image/svg+xml;base64,"] {
+        for size in [0, 1, 2, 3, 4097] {
+            let bytes = vec![0xfb; size];
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            assert_eq!(icon_uri(&bytes, prefix), Some(format!("{prefix}{encoded}")));
+        }
+    }
+}
+
 /// return a `data:image/png;base64,...` URI for the exe's icon, or None.
 pub fn app_icon(path: String) -> Option<String> {
     #[cfg(windows)]
     {
         let png = win::extract_png(&path)?;
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-        Some(format!("data:image/png;base64,{b64}"))
+        icon_uri(&png, PNG_PREFIX)
     }
     #[cfg(target_os = "linux")]
     {
@@ -34,13 +59,11 @@ pub(crate) mod linux {
     pub fn icon_data_uri(path: &str) -> Option<String> {
         let file = icon_path(path)?;
         let bytes = std::fs::read(&file).ok()?;
-        let mime = match file.extension().and_then(|e| e.to_str()) {
-            Some("svg") => "image/svg+xml",
-            _ => "image/png",
+        let prefix = match file.extension().and_then(|e| e.to_str()) {
+            Some("svg") => "data:image/svg+xml;base64,",
+            _ => super::PNG_PREFIX,
         };
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Some(format!("data:{mime};base64,{b64}"))
+        super::icon_uri(&bytes, prefix)
     }
 
     pub fn icon_path(path: &str) -> Option<PathBuf> {
@@ -66,7 +89,7 @@ pub(crate) mod linux {
                 };
                 if desktop_matches(&text, path, binary) {
                     if let Some(icon) = field(&text, "Icon") {
-                        return Some(icon);
+                        return Some(icon.to_owned());
                     }
                 }
             }
@@ -101,7 +124,7 @@ pub(crate) mod linux {
         ["Name", "StartupWMClass"]
             .into_iter()
             .filter_map(|key| field(text, key))
-            .map(|identity| normalized_identifier(&identity))
+            .map(normalized_identifier)
             .any(|identity| identity.len() >= 4 && bundle.starts_with(&identity))
     }
 
@@ -113,10 +136,10 @@ pub(crate) mod linux {
             .collect()
     }
 
-    fn field(text: &str, key: &str) -> Option<String> {
+    fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         text.lines()
             .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
-            .map(|v| v.trim().to_string())
+            .map(str::trim)
             .filter(|v| !v.is_empty())
     }
 
@@ -127,27 +150,35 @@ pub(crate) mod linux {
             let p = PathBuf::from(name);
             return p.exists().then_some(p);
         }
+        let files = [format!("{name}.png"), format!("{name}.svg")];
         for base in icon_roots(path) {
+            let theme = base.join("hicolor");
             for size in ["256x256", "128x128", "96x96", "64x64", "48x48", "scalable"] {
-                for ext in ["png", "svg"] {
-                    let p = base
-                        .join("hicolor")
-                        .join(size)
-                        .join("apps")
-                        .join(format!("{name}.{ext}"));
+                let apps = theme.join(size).join("apps");
+                for file in &files {
+                    let p = apps.join(file);
                     if p.exists() {
                         return Some(p);
                     }
                 }
             }
         }
-        for ext in ["png", "svg", "xpm"] {
-            let p = PathBuf::from(format!("/usr/share/pixmaps/{name}.{ext}"));
-            if ext != "xpm" && p.exists() {
+        for file in &files {
+            let p = Path::new("/usr/share/pixmaps").join(file);
+            if p.exists() {
                 return Some(p);
             }
         }
         None
+    }
+
+    // For ordinary /usr/bin tools, bundled_usr already put this directory
+    // first. Preserve that order without scanning the same files on a miss.
+    fn append_system_dir(dirs: &mut Vec<PathBuf>, leaf: &str) {
+        let system = Path::new("/usr/share").join(leaf);
+        if !dirs.contains(&system) {
+            dirs.push(system);
+        }
     }
 
     fn icon_roots(path: &str) -> Vec<PathBuf> {
@@ -160,7 +191,7 @@ pub(crate) mod linux {
             roots.push(PathBuf::from(home).join(".icons"));
         }
         roots.push(PathBuf::from("/usr/local/share/icons"));
-        roots.push(PathBuf::from("/usr/share/icons"));
+        append_system_dir(&mut roots, "icons");
         roots
     }
 
@@ -173,7 +204,7 @@ pub(crate) mod linux {
             dirs.push(PathBuf::from(home).join(".local/share/applications"));
         }
         dirs.push(PathBuf::from("/usr/local/share/applications"));
-        dirs.push(PathBuf::from("/usr/share/applications"));
+        append_system_dir(&mut dirs, "applications");
         dirs
     }
 
@@ -186,7 +217,22 @@ pub(crate) mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::desktop_matches;
+        use super::{desktop_dirs, desktop_matches, icon_roots};
+
+        #[test]
+        fn system_binaries_search_system_data_once_without_changing_precedence() {
+            for (dirs, leaf) in [
+                (desktop_dirs("/usr/bin/tool"), "applications"),
+                (icon_roots("/usr/bin/tool"), "icons"),
+            ] {
+                let system = std::path::Path::new("/usr/share").join(leaf);
+                assert_eq!(dirs.first(), Some(&system));
+                assert_eq!(dirs.iter().filter(|dir| **dir == system).count(), 1);
+            }
+            let dirs = desktop_dirs("/opt/bundle/usr/bin/tool");
+            assert!(dirs[0].ends_with("bundle/usr/share/applications"));
+            assert_eq!(dirs.last().unwrap(), std::path::Path::new("/usr/share/applications"));
+        }
 
         #[test]
         fn matches_the_desktop_executable_directly() {

@@ -16,6 +16,23 @@ const PERF_SAMPLE_TID: u64 = 1 << 1;
 const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const DATA_PAGES: usize = 8;
+// _IOW('$', 6, char *) in the generic ioctl encoding (x86, arm, riscv, ...)
+const PERF_EVENT_IOC_SET_FILTER: libc::c_ulong = (1 << 30)
+    | ((std::mem::size_of::<*const libc::c_char>() as libc::c_ulong) << 16)
+    | ((b'$' as libc::c_ulong) << 8)
+    | 6;
+
+// kernel-side filters, so the kernel drops samples the parsers below would
+// drop anyway before it copies them into a ring or wakes this process. the
+// send/recv tracepoints fire for every socket message on the machine (unix
+// sockets, TCP, netlink), of which only UDP payload bytes are counted here.
+// each list runs from the most to the least specific; the first the kernel
+// accepts is kept, and userspace still applies every check itself.
+const DATAGRAM_FILTERS: &[&str] = &[
+    "protocol == 17 && (family == 2 || family == 10) && ret > 0 && !(flags & 2)",
+    "protocol == 17 && (family == 2 || family == 10) && ret > 0",
+];
+const OWNER_FILTERS: &[&str] = &["protocol == 6"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FlowKey {
@@ -54,7 +71,7 @@ impl OwnerListener {
         let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as i32;
         let mut rings = Vec::new();
         for cpu in 0..cpus {
-            if let Ok(ring) = PerfRing::open(id, cpu) {
+            if let Ok(ring) = PerfRing::open(id, cpu, OWNER_FILTERS) {
                 rings.push(ring);
             }
         }
@@ -127,7 +144,7 @@ impl DatagramListener {
         let exec = root.join("events/sched/sched_process_exec");
         let exec_id = read_event_id(&exec)?;
         let exec_fields = ExecFields::parse(&std::fs::read_to_string(exec.join("format"))?)?;
-        let exec_rings = open_event_rings(exec_id)?;
+        let exec_rings = open_event_rings(exec_id, &[])?;
         let polls = rings
             .iter()
             .map(|source| source.ring.fd.as_raw_fd())
@@ -222,7 +239,7 @@ fn open_datagram_rings(name: &str, sent: bool) -> io::Result<Vec<DatagramRing>> 
     let event = root.join("events/sock").join(name);
     let id = read_event_id(&event)?;
     let fields = LengthFields::parse(&std::fs::read_to_string(event.join("format"))?)?;
-    Ok(open_event_rings(id)?
+    Ok(open_event_rings(id, DATAGRAM_FILTERS)?
         .into_iter()
         .map(|ring| DatagramRing { ring, fields, sent })
         .collect())
@@ -235,10 +252,10 @@ fn read_event_id(event: &Path) -> io::Result<u64> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn open_event_rings(id: u64) -> io::Result<Vec<PerfRing>> {
+fn open_event_rings(id: u64, filters: &[&str]) -> io::Result<Vec<PerfRing>> {
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as i32;
     let rings = (0..cpus)
-        .filter_map(|cpu| PerfRing::open(id, cpu).ok())
+        .filter_map(|cpu| PerfRing::open(id, cpu, filters).ok())
         .collect::<Vec<_>>();
     if rings.is_empty() {
         return Err(io::Error::new(
@@ -283,7 +300,7 @@ struct PerfRing {
 }
 
 impl PerfRing {
-    fn open(event_id: u64, cpu: i32) -> io::Result<Self> {
+    fn open(event_id: u64, cpu: i32, filters: &[&str]) -> io::Result<Self> {
         let attr = PerfEventAttr {
             kind: PERF_TYPE_TRACEPOINT,
             size: 64,
@@ -307,6 +324,7 @@ impl PerfRing {
             return Err(io::Error::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        set_filter(&fd, filters);
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let mapping_len = page * (1 + DATA_PAGES);
         let mapping = unsafe {
@@ -388,6 +406,41 @@ impl PerfRing {
                 );
             }
         }
+    }
+}
+
+/// install the first filter the kernel accepts. a kernel without event
+/// filters, or with an older filter grammar, keeps the unfiltered event
+fn set_filter(fd: &OwnedFd, filters: &[&str]) {
+    if !cfg!(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )) {
+        return;
+    }
+    for filter in filters {
+        let Ok(filter) = std::ffi::CString::new(*filter) else {
+            continue;
+        };
+        let rc = unsafe {
+            libc::ioctl(
+                fd.as_raw_fd(),
+                PERF_EVENT_IOC_SET_FILTER as _,
+                filter.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        tracing::debug!(
+            "tracepoint filter {filter:?} rejected: {}",
+            io::Error::last_os_error()
+        );
     }
 }
 
@@ -615,6 +668,49 @@ fn read_array<const N: usize>(raw: &[u8], field: Field) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn filter_ioctl_matches_the_kernel_header() {
+        assert_eq!(PERF_EVENT_IOC_SET_FILTER, 0x4008_2406);
+    }
+
+    // needs root and tracefs, so it passes trivially where the listener
+    // cannot open (unprivileged CI); there it checks the kernel filter keeps
+    // every UDP byte this process moves and the unix messages beside them
+    // never reach the totals
+    #[test]
+    fn datagram_listener_counts_udp_bytes_under_its_filter() {
+        let Ok(mut listener) = DatagramListener::open() else {
+            return;
+        };
+        let pid = std::process::id();
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (unix_a, unix_b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut buf = [0u8; 2048];
+        for size in [100usize, 700, 1200] {
+            sender
+                .send_to(&vec![7u8; size], receiver.local_addr().unwrap())
+                .unwrap();
+            assert_eq!(receiver.recv(&mut buf).unwrap(), size);
+            unix_a.send(&[1u8; 64]).unwrap();
+            unix_b.recv(&mut buf).unwrap();
+        }
+        let (mut sent, mut recv) = (0, 0);
+        for _ in 0..20 {
+            let mut bytes = Vec::new();
+            listener.receive(50, &mut bytes).unwrap();
+            for total in bytes.iter().filter(|total| total.pid == pid) {
+                sent += total.sent;
+                recv += total.recv;
+            }
+            if sent >= 2000 && recv >= 2000 {
+                break;
+            }
+        }
+        assert_eq!((sent, recv), (2000, 2000));
+    }
 
     #[test]
     fn parses_tracepoint_fields_and_ipv4_flow() {

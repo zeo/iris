@@ -66,3 +66,38 @@ it("displays an oversized theme icon without retaining it after unmount", async 
   }
   expect(invoke).toHaveBeenCalledTimes(2);
 });
+
+it("bounds host reads, drops abandoned work and drains shared icons after failures", async () => {
+  const started: string[] = [];
+  const firstWave = Promise.withResolvers<string>();
+  vi.mocked(invoke).mockImplementation(async (_, args) => {
+    const { path } = args as { path: string };
+    started.push(path);
+    if (path.startsWith("/busy-")) return firstWave.promise;
+    return "data:," + path.slice(1);
+  });
+  const [last, setLast] = createSignal("/abandoned");
+  const host = document.createElement("div");
+  const dispose = render(() => (
+    <>
+      {Array.from({ length: 8 }, (_, i) => <AppIcon path={"/busy-" + i} />)}
+      <AppIcon path={last()} />
+      <AppIcon path="/shared" />
+    </>
+  ), host);
+  try {
+    expect(started).toHaveLength(8);
+    setLast("/shared");
+    firstWave.reject(new Error("host unavailable"));
+    await vi.waitFor(() => expect(host.querySelectorAll("img")).toHaveLength(2));
+    expect(started).not.toContain("/abandoned");
+    expect(started.filter((path) => path === "/shared")).toHaveLength(1);
+    expect(host.querySelector("img")?.src).toBe("data:,shared");
+    setLast("/abandoned");
+    await vi.waitFor(() => expect(host.querySelector("img")?.src).toBe("data:,abandoned"));
+    expect(started.filter((path) => path === "/abandoned")).toHaveLength(1);
+  } finally {
+    firstWave.resolve("");
+    dispose();
+  }
+});

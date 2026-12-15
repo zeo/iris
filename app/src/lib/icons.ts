@@ -13,10 +13,33 @@ const MAX_RECENT = 128;
 const MAX_CHARS = 256 * 1024;
 let chars = 0;
 
+// The desktop starts a blocking command thread for each icon. Don't launch
+// hundreds at once when a history period opens, or read rows already gone.
+const MAX_READS = 8;
+const waiting = new Map<string, () => Promise<void>>();
+let reading = 0;
+
+function startNext() {
+  if (reading >= MAX_READS) return;
+  const next = waiting.entries().next().value;
+  if (!next) return;
+  const [path, read] = next;
+  waiting.delete(path);
+  reading++;
+  void read().finally(() => {
+    reading--;
+    startNext();
+  });
+}
+
 function release(path: string, entry: IconEntry) {
   if (entry.users || active.get(path) !== entry) return;
   const src = untrack(entry.src);
-  if (src === undefined) return; // still loading; release again when it settles
+  if (src === undefined) {
+    // Drop queued reads, but keep sharing in-flight reads until they settle.
+    if (waiting.delete(path)) active.delete(path);
+    return;
+  }
   active.delete(path);
   if (src.length > MAX_CHARS) return;
   recent.set(path, src);
@@ -42,12 +65,17 @@ function acquire(path: string): IconEntry {
     recent.delete(path);
     chars -= cached.length;
   } else {
-    invoke<string | null>("app_icon", { path })
-      .catch(() => null)
-      .then((data) => {
-        setSrc(data ?? "");
-        release(path, entry);
-      });
+    waiting.set(path, async () => {
+      let data: string | null;
+      try {
+        data = await invoke<string | null>("app_icon", { path });
+      } catch {
+        data = null;
+      }
+      setSrc(data ?? "");
+      release(path, entry);
+    });
+    startNext();
   }
   return entry;
 }

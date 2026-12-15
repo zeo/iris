@@ -10,6 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const NETLINK_INET_DIAG: libc::c_int = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
+// the original inet_diag request, which dumps TCP sockets of both families
+const TCPDIAG_GETSOCK: u16 = 18;
 const SOCK_DESTROY: u16 = 21;
 
 // the tcp_info extension carries the byte counters; extensions are 1-indexed in
@@ -64,27 +66,51 @@ pub fn dump_for_attribution() -> Vec<SockInfo> {
 
 fn dump_with_tcp_states(tcp_state_mask: u32) -> Vec<SockInfo> {
     let mut out = Vec::new();
-    for (family, proto, ipproto, states) in [
-        (
-            libc::AF_INET,
-            Protocol::Tcp,
-            libc::IPPROTO_TCP,
-            tcp_state_mask,
-        ),
-        (
-            libc::AF_INET6,
-            Protocol::Tcp,
-            libc::IPPROTO_TCP,
-            tcp_state_mask,
-        ),
-        (libc::AF_INET, Protocol::Udp, libc::IPPROTO_UDP, STATES_ALL),
-        (libc::AF_INET6, Protocol::Udp, libc::IPPROTO_UDP, STATES_ALL),
-    ] {
-        if let Err(e) = dump_one(family as u8, proto, ipproto as u8, states, &mut out) {
+    // a TCP dump walks the kernel's whole established hash, however few
+    // sockets it holds, so one walk for both families halves the dominant
+    // cost of a sample. a kernel without the old request falls back to one
+    // dump per family.
+    if let Err(e) = dump_tcp_both_families(tcp_state_mask, &mut out) {
+        tracing::debug!("combined TCP sock_diag dump failed: {e}");
+        out.clear();
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let (family, proto) = (family as u8, libc::IPPROTO_TCP as u8);
+            let result = dump_one(family, Protocol::Tcp, proto, tcp_state_mask, &mut out);
+            if let Err(e) = result {
+                tracing::debug!("sock_diag dump failed (family {family}): {e}");
+            }
+        }
+    }
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        let (family, proto) = (family as u8, libc::IPPROTO_UDP as u8);
+        let result = dump_one(family, Protocol::Udp, proto, STATES_ALL, &mut out);
+        if let Err(e) = result {
             tracing::debug!("sock_diag dump failed (family {family}): {e}");
         }
     }
     out
+}
+
+/// every TCP socket of both families in one walk, IPv4 first, then IPv6, in
+/// the order the two per-family dumps list them
+fn dump_tcp_both_families(states: u32, out: &mut Vec<SockInfo>) -> std::io::Result<()> {
+    let start = out.len();
+    let sock = NlSocket::open(NETLINK_INET_DIAG)?;
+    sock.send(&build_compat_request(states))?;
+    sock.recv_dump(|msg_type, payload| {
+        if msg_type == TCPDIAG_GETSOCK {
+            if let Some(info) = payload
+                .first()
+                .and_then(|&family| parse_msg(family, Protocol::Tcp, payload))
+            {
+                out.push(info);
+            }
+        }
+    })?;
+    // one walk interleaves the families; a stable sort restores the order the
+    // per-family dumps gave, which first-wins indexes downstream rely on
+    out[start..].sort_by_key(|socket| socket.local.0.is_ipv6());
+    Ok(())
 }
 
 // every state bit set except LISTEN
@@ -130,6 +156,27 @@ fn build_request(family: u8, ipproto: u8, states: u32) -> Vec<u8> {
     buf[body + 2] = EXT_INFO_BIT;
     // byte 3 is padding
     buf[body + 4..body + 8].copy_from_slice(&states.to_ne_bytes());
+    buf
+}
+
+/// build the nlmsghdr + inet_diag_req that asks for a dump of TCP sockets of
+/// every family. the kernel answers this original request with no family
+/// filter, so both families come back from a single walk of its tables
+fn build_compat_request(states: u32) -> Vec<u8> {
+    // inet_diag_req is 60 bytes: family, src_len, dst_len, ext, the 48-byte
+    // sockid (all zero for a dump), states(4), dbs(4)
+    const REQ_LEN: usize = 60;
+    const TOTAL: usize = 16 + REQ_LEN;
+    let mut buf = vec![0u8; TOTAL];
+
+    buf[0..4].copy_from_slice(&(TOTAL as u32).to_ne_bytes());
+    buf[4..6].copy_from_slice(&TCPDIAG_GETSOCK.to_ne_bytes());
+    buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+
+    let body = 16;
+    // family, src_len and dst_len stay zero: the kernel ignores them for a dump
+    buf[body + 3] = EXT_INFO_BIT;
+    buf[body + 52..body + 56].copy_from_slice(&states.to_ne_bytes());
     buf
 }
 
@@ -358,5 +405,55 @@ mod tests {
         assert_eq!(socket.local.1, 1234);
         assert_eq!(socket.remote.1, 443);
         assert_eq!(socket.bytes, Some((900, 1200)));
+    }
+
+    #[test]
+    fn one_walk_lists_both_families_like_the_per_family_dumps() {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_client = std::net::TcpStream::connect(v4.local_addr().unwrap()).unwrap();
+        // a host without IPv6 still checks the IPv4 half
+        let v6 = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_client = v6
+            .as_ref()
+            .map(|listener| std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+
+        let key = |socket: &SockInfo| (socket.cookie, socket.inode, socket.local, socket.remote);
+        let mut combined = Vec::new();
+        dump_tcp_both_families(STATES_ALL, &mut combined).unwrap();
+        let mut separate = Vec::new();
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let proto = libc::IPPROTO_TCP as u8;
+            dump_one(family as u8, Protocol::Tcp, proto, STATES_ALL, &mut separate).unwrap();
+        }
+        // other tests open and close sockets meanwhile, so compare the sockets
+        // this test owns, and check the families come in per-family order
+        let ours = |sockets: &[SockInfo]| -> Vec<_> {
+            let mut endpoints = vec![v4.local_addr().unwrap(), v4_client.local_addr().unwrap()];
+            if let (Some(listener), Some(client)) = (&v6, &v6_client) {
+                endpoints.extend([listener.local_addr().unwrap(), client.local_addr().unwrap()]);
+            }
+            sockets
+                .iter()
+                .filter(|socket| {
+                    endpoints
+                        .iter()
+                        .any(|endpoint| (endpoint.ip(), endpoint.port()) == socket.local)
+                })
+                .map(key)
+                .collect()
+        };
+        assert_eq!(ours(&combined), ours(&separate));
+        assert!(ours(&combined).len() >= if v6.is_some() { 4 } else { 2 });
+        let first_v6 = combined.iter().position(|socket| socket.local.0.is_ipv6());
+        if let Some(first_v6) = first_v6 {
+            assert!(combined[first_v6..].iter().all(|socket| socket.local.0.is_ipv6()));
+        }
+        // the tcp_info counters come back on the single walk too
+        let client = v4_client.local_addr().unwrap();
+        let client = combined
+            .iter()
+            .find(|socket| socket.local == (client.ip(), client.port()))
+            .unwrap();
+        assert!(client.bytes.is_some());
     }
 }

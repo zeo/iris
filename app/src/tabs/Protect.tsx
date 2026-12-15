@@ -209,7 +209,9 @@ export function Protect() {
   const inventory = createMemo(() => {
     const slots = new Map<string, number>();
     const rows: AppRow[] = [];
+    let allLiveThrough = Infinity;
     for (const known of knownApps()) {
+      allLiveThrough = known.installed ? Math.min(allLiveThrough, known.last_seen + INACTIVE_AFTER_MS) : -Infinity;
       const key = pathKey(known.app);
       const slot = slots.get(key) ?? rows.length;
       slots.set(key, slot);
@@ -233,7 +235,21 @@ export function Protect() {
         ruleOnly.set(key, row);
       }
     }
-    return { rows, slots, ruleOnly };
+    return { rows, slots, ruleOnly, allLiveThrough };
+  });
+
+  // A quiet tick can advance the inactivity cutoff and rule lifetimes
+  // without changing the app list. Keep the clock on the raw feed above.
+  const tableSamples = createMemo(() => {
+    const samples = engine.apps();
+    return samples.length ? samples : undefined;
+  });
+
+  // Remember misses only for unmodified inventory slots. A live overlay
+  // can match on its current name or hosts, even if the static row didn't.
+  const search = createMemo(() => {
+    const needle = query().trim().toLowerCase();
+    return { needle, misses: needle ? new Uint8Array(inventory().rows.length) : undefined };
   });
 
   // Overlay each tick without retaining last tick's samples. Unchanged
@@ -245,7 +261,7 @@ export function Protect() {
     const rows = base.rows.slice();
     const extra = new Map<string, number>();
     let stableNames = true;
-    for (const sample of engine.apps()) {
+    for (const sample of tableSamples() ?? []) {
       const key = pathKey(sample.app);
       let slot = base.slots.get(key) ?? extra.get(key);
       if (slot === undefined) {
@@ -268,7 +284,7 @@ export function Protect() {
       if (!extra.has(key)) rows.push(row);
     }
 
-    const needle = query().trim().toLowerCase();
+    const { needle, misses } = search();
     const mode = filter();
     const sortKey = sort();
     const dir = sortDirection() === "desc" ? -1 : 1;
@@ -281,7 +297,9 @@ export function Protect() {
     }
     const entries: Array<{ row: AppRow; label: string; metric: number }> = [];
 
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (misses?.[i] && row === base.rows[i]) continue;
       if (mode === "active" && !row.sample?.online) continue;
       if (mode === "ruled" && row.rules.length === 0) continue;
       const label = row.sample?.name ?? row.name ?? fileName(row.app);
@@ -291,6 +309,7 @@ export function Protect() {
           !row.app.toLowerCase().includes(needle) &&
           !hostsFor(row.sample).toLowerCase().includes(needle)
         ) {
+          if (misses && row === base.rows[i]) misses[i] = 1;
           continue;
         }
       }
@@ -325,16 +344,29 @@ export function Protect() {
 
   // active rows first, then the inactive group. both keep the
   // chosen sort within the group.
-  const partitionedRows = createMemo(() => {
+  type Sections = { rows: AppRow[]; at: number; through: number; live: AppRow[]; inactive: AppRow[] };
+  const partitionedRows = createMemo((previous?: Sections): Sections => {
     const rows = appRows();
     const current = now();
+    // Inactivity starts strictly after the 30-day mark. Recheck if the
+    // wall clock moves backwards, or if any input affecting the list changed.
+    if (previous?.rows === rows && current >= previous.at && current <= previous.through) return previous;
+    // Only inventory rows can expire. A live overlay can keep a row active,
+    // never make it inactive before that cutoff.
+    const { allLiveThrough } = inventory();
+    if (current <= allLiveThrough) return { rows, at: current, through: allLiveThrough, live: rows, inactive: [] };
     const live: AppRow[] = [];
     const inactive: AppRow[] = [];
     for (const row of rows) {
       if (isInactive(row, current)) inactive.push(row);
       else live.push(row);
     }
-    return { live, inactive };
+    // A nonempty sample list already invalidates the rows on every tick.
+    const through = tableSamples() ? current : live.reduce(
+      (end, row) => row.lastSeen === undefined ? end : Math.min(end, row.lastSeen + INACTIVE_AFTER_MS),
+      Infinity,
+    );
+    return { rows, at: current, through, live, inactive };
   });
   const liveRows = () => partitionedRows().live;
   const inactiveRows = () => partitionedRows().inactive;

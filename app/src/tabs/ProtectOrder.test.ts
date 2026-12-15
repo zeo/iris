@@ -66,7 +66,18 @@ it("reuses only name order, preserving tie order, fresh samples, renames and sea
       expect(cell?.textContent).toBe(label);
       expect(cell?.getAttribute("title")).toBe(label);
     }
+    fileName.mockClear();
     setApps([sample]);
+    expect(first()).toBeUndefined();
+    expect(fileName).not.toHaveBeenCalledWith(seed[59].app);
+    // A previous static miss can match either a fresh host or a renamed app.
+    setApps([{ ...next, app: seed[59].app }]);
+    expect(first()).toBe(seed[59].app);
+    setApps([]);
+    expect(first()).toBeUndefined();
+    setKnown([...seed.slice(0, 59), { ...seed[59], name: "fresh.invalid" }]);
+    expect(first()).toBe(seed[59].app);
+    setKnown([seed[1], seed[0], ...seed.slice(2)]);
     expect(first()).toBeUndefined();
     search("");
     expect(first()).toBe(seed[1].app);
@@ -125,6 +136,60 @@ it("keeps inventory, live and rule-only ties in order without leaking samples be
     expect(blockedPath()).toBe(known);
   } finally {
     dispose();
+    vi.restoreAllMocks();
+  }
+});
+
+it("does not re-sort a quiet inventory but still crosses and reverses the inactivity cutoff", () => {
+  const cutoff = 1_800_000_000_000;
+  let now = cutoff - 1;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const known = {
+    app: "/inventory/editor", name: null, installed: true, last_seen: cutoff - 30 * 86_400_000,
+  };
+  const [apps, setApps] = createSignal<AppSample[]>([]);
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  const [inventoryRows, setInventoryRows] = createSignal([known]);
+  vi.spyOn(inventory, "knownApps").mockImplementation(inventoryRows);
+  vi.mocked(invoke).mockImplementation(async (name) => name === "list_caps" ? [] : null);
+  const fileName = vi.spyOn(paths, "fileName");
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Protect, host);
+  const visible = () => host.querySelector(".protect-app-meta small")?.textContent;
+  try {
+    const input = host.querySelector<HTMLInputElement>(".protect-search input")!;
+    input.value = "editor";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(visible()).toBe(known.app);
+    fileName.mockClear();
+    now = cutoff;
+    setApps([]);
+    expect(visible()).toBe(known.app);
+    expect(fileName).not.toHaveBeenCalledWith(known.app);
+    now++;
+    setApps([]);
+    expect(visible()).toBeUndefined();
+    expect(host.querySelector(".protect-group-toggle b")?.textContent).toBe("1");
+    now = cutoff - 1;
+    setApps([]);
+    expect(visible()).toBe(known.app);
+    setInventoryRows([{ ...known, installed: false }]);
+    expect(visible()).toBeUndefined();
+    setInventoryRows([known]);
+    expect(visible()).toBe(known.app);
+    now = cutoff + 1;
+    setApps([{
+      app: known.app, name: null, online: true, connections: 1,
+      rate_sent: 0, rate_recv: 30, total: { sent: 0, recv: 30 }, hosts: [], processes: [],
+    }]);
+    expect(visible()).toBe(known.app);
+    expect(host.querySelector(".protect-table tbody")?.textContent).toContain("30 B/s");
+    setApps([]);
+    expect(visible()).toBeUndefined();
+  } finally {
+    dispose();
+    host.remove();
     vi.restoreAllMocks();
   }
 });

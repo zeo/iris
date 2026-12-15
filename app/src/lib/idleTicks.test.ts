@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { createComputed, createRoot } from "solid-js";
 import { expect, it, vi } from "vitest";
-import { engine, initEngine, type AppSample, type StatsTick } from "./engine";
+import { engine, initEngine, setTickCadence, type AppSample, type StatsTick } from "./engine";
 
 const mock = vi.hoisted(() => ({
   tick: undefined as undefined | ((event: { payload: StatsTick }) => void),
@@ -97,5 +97,30 @@ it("reuses a full silent window but still wakes charts, ages out traffic and res
     expect(engine.ring()).toEqual([{ sent: 0, recv: 0 }]);
   } finally {
     dispose();
+  }
+});
+
+it("shows a corrected timestamp immediately and resumes the selected cadence from it", () => {
+  initEngine();
+  const start = 1_800_000_000_000;
+  const corrected = start - 300_000;
+  const push = (at_ms: number, rate: number) => {
+    mock.tick!({ payload: {
+      apps: [], adapters: [], at_ms, mode: "ask", total_rate_sent: 0, total_rate_recv: rate,
+    } });
+    return engine.down();
+  };
+  try {
+    for (const cadence of [1000, 4000]) {
+      mock.offline!();
+      setTickCadence(cadence);
+      expect(push(start, 1)).toBe(1);
+      expect(push(corrected, 2)).toBe(2);
+      expect(push(corrected + cadence - 1, 3)).toBe(2);
+      expect(push(corrected + cadence, 4)).toBe(4);
+    }
+  } finally {
+    setTickCadence(1000);
+    mock.offline!();
   }
 });

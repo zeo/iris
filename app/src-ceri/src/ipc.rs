@@ -666,6 +666,16 @@ impl std::fmt::Display for ProtocolMismatch {
 
 impl std::error::Error for ProtocolMismatch {}
 
+// Timestamps use wall time. If it steps backwards after sleep, let the
+// first corrected sample through and measure the next interval from it.
+fn accept_tick(last: &mut u64, at_ms: u64, cadence_ms: u64) -> bool {
+    if at_ms.checked_sub(*last).is_some_and(|elapsed| elapsed < cadence_ms) {
+        return false;
+    }
+    *last = at_ms;
+    true
+}
+
 async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::Result<()> {
     let stream = transport::connect().await?;
     let (mut recv, mut send) = transport::split(stream);
@@ -737,15 +747,9 @@ async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::R
                         }
                         let state = &*TICK_DETAILS;
                         let cadence_ms = state.cadence_ms.load(Ordering::Acquire);
-                        // a tick stamped before the last one (wall clock stepped
-                        // back after sleep) would otherwise stall the cadence
-                        // gate and freeze every view until it caught up
-                        if tick.at_ms < last_tick_emit
-                            || tick.at_ms.saturating_sub(last_tick_emit) < cadence_ms
-                        {
+                        if !accept_tick(&mut last_tick_emit, tick.at_ms, cadence_ms) {
                             continue;
                         }
-                        last_tick_emit = tick.at_ms;
                         let detailed = state.detailed.load(Ordering::Acquire);
                         if detailed {
                             clear_last_tick();
@@ -954,6 +958,20 @@ fn set_status(app: &AppHandle, online: bool, version: Option<String>, mismatch: 
 mod tests {
     use super::{clear_last_tick, emit_compact, graph_buckets, host_summary, take_last_tick, usage_totals};
     use iris_core::{AppId, AppSample, ByteCounts, FirewallMode, ProcSample, StatsTick};
+
+    #[test]
+    fn a_clock_correction_restarts_the_desktop_refresh_interval() {
+        let start = 1_800_000_000_000u64;
+        let corrected = start - 300_000;
+        for cadence in [1_000, 4_000] {
+            let mut last = start;
+            assert!(!super::accept_tick(&mut last, start + cadence - 1, cadence));
+            assert!(super::accept_tick(&mut last, corrected, cadence));
+            assert!(!super::accept_tick(&mut last, corrected, cadence));
+            assert!(!super::accept_tick(&mut last, corrected + cadence - 1, cadence));
+            assert!(super::accept_tick(&mut last, corrected + cadence, cadence));
+        }
+    }
 
     #[test]
     fn graph_sums_only_occupied_buckets_in_time_order_with_js_precision() {

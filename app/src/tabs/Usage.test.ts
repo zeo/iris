@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { engine } from "../lib/engine";
 import { invoke } from "../lib/host";
 import { Usage } from "./Usage";
 
@@ -23,6 +25,7 @@ afterEach(() => {
   dispose();
   root.remove();
   localStorage.removeItem("usage.span");
+  vi.restoreAllMocks();
   vi.resetAllMocks();
 });
 
@@ -129,6 +132,38 @@ describe("Usage selection", () => {
     expect(root.querySelector(".usage-host .name")?.textContent).toBe("host-0.test");
     expect(root.querySelector<HTMLElement>(".usage-host .meter span")?.style.width).toBe("25%");
     expect(invoke).toHaveBeenCalledWith("get_host_summary", expect.objectContaining({ path: "/a" }));
+  });
+
+  it("skips hosts for a missing app but restores its open row when it returns", async () => {
+    localStorage.setItem("usage.span", JSON.stringify("month"));
+    let month = true;
+    const queries: string[] = [];
+    const [online, setOnline] = createSignal(false);
+    vi.spyOn(engine, "online").mockImplementation(online);
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_usage_totals") return month ? [total("/rare")] : [total("/other")];
+      if (command === "get_host_summary") {
+        queries.push((args as { path: string }).path);
+        return { rows: [{ host: "rare.test", bytes }], hidden: 0, peak: 15 };
+      }
+      return [];
+    });
+    mount();
+    const periods = root.querySelectorAll<HTMLButtonElement>(".seg button");
+    await vi.waitFor(() => expect(root.querySelector(".row.usage")).not.toBeNull());
+    root.querySelector<HTMLButtonElement>(".row.usage")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("rare.test"));
+    month = false;
+    periods[0].click();
+    await vi.waitFor(() => expect(root.textContent).toContain("other"));
+    expect(root.querySelector(".usage-hosts")).toBeNull();
+    expect(queries).toEqual(["/rare"]);
+    month = true;
+    periods[2].click();
+    await vi.waitFor(() => expect(root.textContent).toContain("rare.test"));
+    expect(queries).toEqual(["/rare", "/rare"]);
+    setOnline(true);
+    await vi.waitFor(() => expect(queries).toEqual(["/rare", "/rare", "/rare"]));
   });
 
   it("does not reuse the previous app's hosts while expanding another app", async () => {

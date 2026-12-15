@@ -87,7 +87,10 @@ export function Usage() {
   const [hosts] = createResource(
     () => {
       const path = opened();
-      return path ? { path, span: span(), online: engine.online() } : undefined;
+      // Totals refresh on period changes and reconnects. Remember the open
+      // path, but don't query host history for a row this period can't show.
+      if (!path || totals.loading || !totals()?.some((row) => row.app === path)) return;
+      return { path, span: span() };
     },
     async ({ path, span: s }): Promise<HostSummary> => {
       try {

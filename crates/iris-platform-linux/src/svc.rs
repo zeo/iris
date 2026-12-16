@@ -1,14 +1,15 @@
 //! maps process ids to the systemd unit that owns them, so a process managed by
 //! a service shows the unit name (e.g. `NetworkManager.service`) rather than a
 //! bare pid, mirroring the Windows service-host mapping. the unit comes from the
-//! process's cgroup, which systemd names after the unit. rebuilt on a slow
-//! cadence since the pid-to-unit binding is stable for the life of the process.
+//! process's cgroup, which systemd names after the unit. only the processes the
+//! monitor reports on are looked up, and each lookup is kept until the next
+//! refresh, since the pid-to-unit binding is stable for the life of the process.
 
 use std::collections::HashMap;
 use std::fs;
 
 pub struct ServiceMap {
-    by_pid: HashMap<u32, Vec<String>>,
+    by_pid: HashMap<u32, Option<String>>,
 }
 
 impl ServiceMap {
@@ -18,31 +19,21 @@ impl ServiceMap {
         }
     }
 
-    /// the unit hosting `pid`, if any
-    pub fn get(&self, pid: u32) -> Option<&[String]> {
-        self.by_pid.get(&pid).map(Vec::as_slice)
+    /// the unit hosting `pid`, if any; read from /proc the first time `pid` is
+    /// asked for after a refresh
+    pub fn get(&mut self, pid: u32) -> Option<&[String]> {
+        self.by_pid
+            .entry(pid)
+            .or_insert_with(|| unit_of(pid))
+            .as_ref()
+            .map(std::slice::from_ref)
     }
 
-    /// re-scan /proc for cgroup unit membership; keeps the last good map on a
-    /// read failure
+    /// forget every lookup, so a reused pid or a process moved to another
+    /// cgroup is read again. reading only the pids asked for skips the cgroup
+    /// file of every other process on the machine
     pub fn refresh(&mut self) {
-        let mut map: HashMap<u32, Vec<String>> = HashMap::new();
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if let Some(unit) = unit_of(pid) {
-                map.entry(pid).or_default().push(unit);
-            }
-        }
-        self.by_pid = map;
+        self.by_pid.clear();
     }
 }
 
@@ -104,6 +95,21 @@ mod tests {
             service_component("/system.slice/system-getty.slice/getty@tty1.service"),
             Some("getty@tty1.service".to_string())
         );
+    }
+
+    #[test]
+    fn reads_a_pid_once_until_the_next_refresh() {
+        let pid = std::process::id();
+        let mut map = ServiceMap::new();
+        assert_eq!(
+            map.get(pid).map(<[String]>::to_vec),
+            unit_of(pid).map(|unit| vec![unit])
+        );
+        assert_eq!(map.by_pid.len(), 1);
+        map.get(pid);
+        assert_eq!(map.by_pid.len(), 1);
+        map.refresh();
+        assert!(map.by_pid.is_empty());
     }
 
     #[test]

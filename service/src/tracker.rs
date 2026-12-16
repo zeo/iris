@@ -153,8 +153,8 @@ impl Tracker {
     }
 
     pub fn tick(&mut self, now: u64) -> StatsTick {
-        // service to pid bindings are stable, so re-enumerate them only every
-        // tenth tick (~10s) rather than on every sample
+        // service to pid bindings are stable, so refresh them only every tenth
+        // tick (~10s) rather than on every sample
         #[cfg(has_platform)]
         if self.ticks.is_multiple_of(10) {
             self.svc.refresh();

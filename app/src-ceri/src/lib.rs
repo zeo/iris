@@ -19,6 +19,7 @@ mod updater;
 use ceri::{MenuItem, Monitor, TrayConfig, TrayEvent, WindowAction, WindowConfig};
 use iris_core::FirewallMode;
 use std::sync::{LazyLock, Mutex, OnceLock};
+use tracing_subscriber::{filter::Targets, fmt, prelude::*};
 
 /// the page's measured device-pixel-ratio (physical px per CSS px). the
 /// frontend reports it after load so window sizing can multiply CSS sizes by it
@@ -154,6 +155,19 @@ fn capabilities() -> ceri::Capabilities {
     ceri::Capabilities::new(vec![grant("main", MAIN_COMMANDS), grant(prompt::LABEL, PROMPT_COMMANDS)])
 }
 
+// empty entries are skipped as `EnvFilter` skipped them: `Targets` reads one
+// as every target at trace
+fn log_targets(default: Targets) -> Targets {
+    let from_env = std::env::var("RUST_LOG").ok().and_then(|dirs| {
+        let dirs: Vec<_> = dirs.split(',').filter(|d| !d.is_empty()).collect();
+        if dirs.is_empty() {
+            return Some(Targets::new());
+        }
+        dirs.join(",").parse().ok()
+    });
+    from_env.unwrap_or(default)
+}
+
 /// build and run the ceri application
 pub fn run() {
     #[cfg(windows)]
@@ -165,11 +179,14 @@ pub fn run() {
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "iris=info,iris_ipc=info".into()),
-        )
+    let targets = log_targets(
+        Targets::new()
+            .with_target("iris", tracing::Level::INFO)
+            .with_target("iris_ipc", tracing::Level::INFO),
+    );
+    tracing_subscriber::registry()
+        .with(targets)
+        .with(fmt::layer())
         .init();
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(32);

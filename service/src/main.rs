@@ -29,6 +29,7 @@ use engine::Engine;
 use iris_store::Store;
 use rules::RuleStore;
 use std::sync::{Arc, Mutex};
+use tracing_subscriber::{filter::Targets, fmt, prelude::*};
 
 fn open_store() -> Store {
     let dir = paths::data_dir();
@@ -135,22 +136,39 @@ impl std::io::Write for RollingLog {
     }
 }
 
+// empty entries are skipped as `EnvFilter` skipped them: `Targets` reads one
+// as every target at trace
+fn log_targets(default: Targets) -> Targets {
+    let from_env = std::env::var("RUST_LOG").ok().and_then(|dirs| {
+        let dirs: Vec<_> = dirs.split(',').filter(|d| !d.is_empty()).collect();
+        if dirs.is_empty() {
+            return Some(Targets::new());
+        }
+        dirs.join(",").parse().ok()
+    });
+    from_env.unwrap_or(default)
+}
+
 fn init_logging(to_file: bool) {
-    let filter =
-        || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let targets = log_targets(Targets::new().with_default(tracing::Level::INFO));
     if to_file && paths::ensure_data_dir().is_ok() {
         let dir = paths::log_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(log) = RollingLog::open(dir.join("engine.log")) {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter())
+            let file = fmt::layer()
                 .with_ansi(false)
-                .with_writer(std::sync::Mutex::new(log))
+                .with_writer(std::sync::Mutex::new(log));
+            tracing_subscriber::registry()
+                .with(targets)
+                .with(file)
                 .init();
             return;
         }
     }
-    tracing_subscriber::fmt().with_env_filter(filter()).init();
+    tracing_subscriber::registry()
+        .with(targets)
+        .with(fmt::layer())
+        .init();
 }
 
 fn run_console() -> anyhow::Result<()> {

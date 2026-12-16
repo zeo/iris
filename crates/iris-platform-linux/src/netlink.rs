@@ -155,6 +155,79 @@ impl NlSocket {
         }
     }
 
+    /// read the replies already queued on the socket, up to one per
+    /// `slot`-byte slice of `buf`, in one recvmmsg without blocking, calling
+    /// `visit(msg_type, seq, payload)` for each message. returns how many
+    /// messages it saw: 0 once the queue is empty. a reply cut short by its
+    /// slot is an error, as its attributes would be read incomplete
+    pub fn recv_queued<F: FnMut(u16, u32, &[u8])>(
+        &self,
+        buf: &mut [u8],
+        slot: usize,
+        mut visit: F,
+    ) -> io::Result<usize> {
+        const MAX_SLOTS: usize = 64;
+        let slots = (buf.len() / slot).min(MAX_SLOTS);
+        // SAFETY: iovec and mmsghdr are plain C structs for which all zeroes
+        // is a valid value
+        let mut iovecs: [libc::iovec; MAX_SLOTS] = unsafe { std::mem::zeroed() };
+        let mut headers: [libc::mmsghdr; MAX_SLOTS] = unsafe { std::mem::zeroed() };
+        for (index, chunk) in buf.chunks_exact_mut(slot).take(slots).enumerate() {
+            iovecs[index] = libc::iovec {
+                iov_base: chunk.as_mut_ptr().cast(),
+                iov_len: slot,
+            };
+            headers[index].msg_hdr.msg_iov = &mut iovecs[index];
+            headers[index].msg_hdr.msg_iovlen = 1;
+        }
+        // SAFETY: each of the first `slots` headers points at one iovec, and
+        // each iovec at its own `slot` bytes of buf, all alive for the call
+        let received = unsafe {
+            libc::recvmmsg(
+                self.raw(),
+                headers.as_mut_ptr(),
+                slots as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if received < 0 {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::WouldBlock => Ok(0),
+                _ => Err(error),
+            };
+        }
+        let mut messages = 0;
+        for (header, datagram) in headers
+            .iter()
+            .zip(buf.chunks_exact(slot))
+            .take(received as usize)
+        {
+            if header.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "netlink reply larger than its buffer",
+                ));
+            }
+            let datagram = &datagram[..header.msg_len as usize];
+            let mut off = 0;
+            while off + 16 <= datagram.len() {
+                let msg_len =
+                    u32::from_ne_bytes(datagram[off..off + 4].try_into().unwrap()) as usize;
+                if msg_len < 16 || off + msg_len > datagram.len() {
+                    break;
+                }
+                let msg_type = u16::from_ne_bytes(datagram[off + 4..off + 6].try_into().unwrap());
+                let seq = u32::from_ne_bytes(datagram[off + 8..off + 12].try_into().unwrap());
+                visit(msg_type, seq, &datagram[off + 16..off + msg_len]);
+                messages += 1;
+                off += align4(msg_len);
+            }
+        }
+        Ok(messages)
+    }
+
     pub fn recv_messages<F: FnMut(u16, &[u8])>(
         &self,
         buf: &mut [u8],

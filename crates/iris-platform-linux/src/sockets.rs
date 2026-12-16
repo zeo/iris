@@ -36,6 +36,8 @@ pub struct SockInfo {
     pub remote: (IpAddr, u16),
     pub uid: u32,
     pub inode: u32,
+    /// the device the socket is bound to, 0 for none; a lookup must name it
+    pub interface: u32,
     /// stable across dumps for the life of the socket; the byte monitor keys its
     /// per-socket counter diff on it
     pub cookie: u64,
@@ -81,21 +83,28 @@ fn dump_with_tcp_states(tcp_state_mask: u32) -> Vec<SockInfo> {
             }
         }
     }
+    dump_udp(&mut out);
+    out
+}
+
+fn dump_udp(out: &mut Vec<SockInfo>) {
     for family in [libc::AF_INET, libc::AF_INET6] {
         let (family, proto) = (family as u8, libc::IPPROTO_UDP as u8);
-        let result = dump_one(family, Protocol::Udp, proto, STATES_ALL, &mut out);
+        let result = dump_one(family, Protocol::Udp, proto, STATES_ALL, out);
         if let Err(e) = result {
             tracing::debug!("sock_diag dump failed (family {family}): {e}");
         }
     }
-    out
 }
 
 /// every TCP socket of both families in one walk, IPv4 first, then IPv6, in
 /// the order the two per-family dumps list them
 fn dump_tcp_both_families(states: u32, out: &mut Vec<SockInfo>) -> std::io::Result<()> {
+    dump_tcp_on(&NlSocket::open(NETLINK_INET_DIAG)?, states, out)
+}
+
+fn dump_tcp_on(sock: &NlSocket, states: u32, out: &mut Vec<SockInfo>) -> std::io::Result<()> {
     let start = out.len();
-    let sock = NlSocket::open(NETLINK_INET_DIAG)?;
     sock.send(&build_compat_request(states))?;
     sock.recv_dump(|msg_type, payload| {
         if msg_type == TCPDIAG_GETSOCK {
@@ -135,6 +144,224 @@ fn dump_one(
         }
     })?;
     Ok(())
+}
+
+/// one TCP socket to look up: its four-tuple and bound device, and its cookie
+/// once a dump or an earlier lookup has seen it
+#[derive(Clone, Copy)]
+struct TcpId {
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+    interface: u32,
+    cookie: u64,
+}
+
+// INET_DIAG_NOCOOKIE in both halves: match the four-tuple alone
+const NO_COOKIE: u64 = u64::MAX;
+
+/// the most sockets [`Sampler`] looks up one by one. a lookup costs 1.3 to
+/// 3 us, so past about a thousand they take as long as a full dump
+const LOOKUP_LIMIT: usize = 1024;
+
+/// the sockets the byte monitor reads every second. a full TCP dump costs
+/// about 1 ms however few sockets there are, as the kernel walks every
+/// bucket of its established hash (131,072 on a 16 GB machine). so only
+/// every [`Sampler::FULL_DUMP_EVERY`] samples does a full dump; the ones in
+/// between look up the sockets the last sample listed and the flows the TCP
+/// state tracepoint reported since, one hash lookup each, and dump the
+/// listeners, which skips the established hash
+pub struct Sampler {
+    known: Vec<TcpId>,
+    until_full: u32,
+}
+
+impl Sampler {
+    /// also the longest a socket the tracepoint missed goes unseen
+    pub const FULL_DUMP_EVERY: u32 = 10;
+
+    pub fn new() -> Self {
+        Self {
+            known: Vec::new(),
+            until_full: 0,
+        }
+    }
+
+    /// the sockets a full attribution dump lists, IPv4 first and listeners
+    /// first within a family, as a full dump orders them. `opened`
+    /// holds the (local, remote) pairs of the flows that changed state since
+    /// the last sample; `full` asks for a full dump, for when the tracepoint
+    /// is not running or a socket may have changed state unseen
+    pub fn sample(
+        &mut self,
+        opened: impl IntoIterator<Item = ((IpAddr, u16), (IpAddr, u16))>,
+        full: bool,
+    ) -> Vec<SockInfo> {
+        if !full && self.until_full > 0 {
+            self.until_full -= 1;
+            match self.look_up(opened) {
+                Ok(sockets) => return sockets,
+                Err(error) => tracing::debug!("TCP socket lookups failed, dumping: {error}"),
+            }
+        }
+        self.until_full = Self::FULL_DUMP_EVERY - 1;
+        let sockets = dump_for_attribution();
+        self.remember(&sockets);
+        sockets
+    }
+
+    fn look_up(
+        &mut self,
+        opened: impl IntoIterator<Item = ((IpAddr, u16), (IpAddr, u16))>,
+    ) -> std::io::Result<Vec<SockInfo>> {
+        let known: std::collections::HashSet<_> =
+            self.known.iter().map(|id| (id.local, id.remote)).collect();
+        let mut ids = self.known.clone();
+        for (local, remote) in opened {
+            if !known.contains(&(local, remote)) {
+                ids.push(TcpId {
+                    local,
+                    remote,
+                    interface: 0,
+                    cookie: NO_COOKIE,
+                });
+            }
+        }
+        if ids.len() > LOOKUP_LIMIT {
+            return Err(std::io::Error::other("too many sockets to look up"));
+        }
+        let mut out = Vec::new();
+        let sock = NlSocket::open(NETLINK_INET_DIAG)?;
+        dump_tcp_on(&sock, 1 << TCP_LISTEN, &mut out)?;
+        lookup_tcp(&sock, &ids, &mut out)?;
+        // as in a full dump: IPv4 first, and listeners first in each family
+        out.sort_by_key(|socket| socket.local.0.is_ipv6());
+        self.remember(&out);
+        dump_udp(&mut out);
+        Ok(out)
+    }
+
+    fn remember(&mut self, sockets: &[SockInfo]) {
+        self.known.clear();
+        self.known.extend(
+            sockets
+                .iter()
+                .filter(|socket| socket.is_tcp() && !socket.is_listener())
+                .map(|socket| TcpId {
+                    local: socket.local,
+                    remote: socket.remote,
+                    interface: socket.interface,
+                    cookie: socket.cookie,
+                }),
+        );
+    }
+}
+
+/// look up each socket, 32 requests to a send. the kernel queues every
+/// answer before the send returns, so one recvmmsg reads them all. a socket
+/// that is gone is left out, and so is a listener that a bare four-tuple
+/// lookup lands on
+fn lookup_tcp(sock: &NlSocket, ids: &[TcpId], out: &mut Vec<SockInfo>) -> std::io::Result<()> {
+    const PER_SEND: usize = 32;
+    // an answer is under 500 bytes: the 72-byte inet_diag_msg, tcp_info and
+    // a few small attributes
+    const REPLY_SLOT: usize = 1024;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut requests = Vec::with_capacity(PER_SEND * LOOKUP_LEN);
+    let mut replies = vec![0u8; PER_SEND * REPLY_SLOT];
+    let mut cookies = std::collections::HashSet::new();
+    for batch in ids.chunks(PER_SEND) {
+        requests.clear();
+        for (index, id) in batch.iter().enumerate() {
+            requests.extend_from_slice(&build_lookup(id, index as u32 + 1));
+        }
+        sock.send(&requests)?;
+        let mut answered = 0;
+        let mut failure = None;
+        while answered < batch.len() {
+            let read = sock.recv_queued(&mut replies, REPLY_SLOT, |msg_type, seq, payload| {
+                match lookup_answer(msg_type, seq, payload, batch) {
+                    Ok(Some(socket)) if cookies.insert(socket.cookie) => out.push(socket),
+                    Ok(_) => {}
+                    Err(error) => failure = Some(error),
+                }
+            })?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if read == 0 {
+                return Err(std::io::Error::other("a socket lookup went unanswered"));
+            }
+            answered += read;
+        }
+    }
+    Ok(())
+}
+
+/// the socket one lookup answer lists, if it is the socket asked for: None
+/// for a socket that is gone, or a listener a bare four-tuple landed on
+fn lookup_answer(
+    msg_type: u16,
+    seq: u32,
+    payload: &[u8],
+    asked: &[TcpId],
+) -> std::io::Result<Option<SockInfo>> {
+    match msg_type {
+        SOCK_DIAG_BY_FAMILY => {
+            let id = (seq as usize)
+                .checked_sub(1)
+                .and_then(|index| asked.get(index));
+            let socket = payload
+                .first()
+                .and_then(|&family| parse_msg(family, Protocol::Tcp, payload));
+            Ok(socket.filter(|socket| {
+                id.is_some_and(|id| (socket.local, socket.remote) == (id.local, id.remote))
+                    && !socket.is_listener()
+            }))
+        }
+        netlink::NLMSG_ERROR => {
+            let code = payload
+                .get(..4)
+                .map_or(0, |code| i32::from_ne_bytes(code.try_into().unwrap()));
+            match -code {
+                0 | libc::ENOENT | libc::ESTALE => Ok(None),
+                errno => Err(std::io::Error::from_raw_os_error(errno)),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+const LOOKUP_LEN: usize = 16 + 56;
+
+/// the nlmsghdr + inet_diag_req_v2 that asks for one TCP socket
+fn build_lookup(id: &TcpId, seq: u32) -> [u8; LOOKUP_LEN] {
+    let mut buf = [0u8; LOOKUP_LEN];
+    buf[0..4].copy_from_slice(&(LOOKUP_LEN as u32).to_ne_bytes());
+    buf[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    buf[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+
+    let body = 16;
+    buf[body] = if id.local.0.is_ipv4() {
+        libc::AF_INET as u8
+    } else {
+        libc::AF_INET6 as u8
+    };
+    buf[body + 1] = libc::IPPROTO_TCP as u8;
+    buf[body + 2] = EXT_INFO_BIT;
+    buf[body + 4..body + 8].copy_from_slice(&STATES_ALL.to_ne_bytes());
+
+    let sockid = body + 8;
+    buf[sockid..sockid + 2].copy_from_slice(&id.local.1.to_be_bytes());
+    buf[sockid + 2..sockid + 4].copy_from_slice(&id.remote.1.to_be_bytes());
+    write_addr(&mut buf[sockid + 4..sockid + 20], id.local.0);
+    write_addr(&mut buf[sockid + 20..sockid + 36], id.remote.0);
+    buf[sockid + 36..sockid + 40].copy_from_slice(&id.interface.to_ne_bytes());
+    buf[sockid + 40..sockid + 44].copy_from_slice(&(id.cookie as u32).to_ne_bytes());
+    buf[sockid + 44..sockid + 48].copy_from_slice(&((id.cookie >> 32) as u32).to_ne_bytes());
+    buf
 }
 
 /// build the nlmsghdr + inet_diag_req_v2 that asks for a full dump
@@ -192,7 +419,7 @@ fn parse_msg(family: u8, proto: Protocol, payload: &[u8]) -> Option<SockInfo> {
     let dport = u16::from_be_bytes([payload[6], payload[7]]);
     let src = read_addr(family, &payload[8..24]);
     let dst = read_addr(family, &payload[24..40]);
-    // idiag_if at 40..44, cookie at 44..52
+    let interface = u32::from_ne_bytes(payload[40..44].try_into().ok()?);
     let cookie_lo = u32::from_ne_bytes(payload[44..48].try_into().ok()?);
     let cookie_hi = u32::from_ne_bytes(payload[48..52].try_into().ok()?);
     let cookie = ((cookie_hi as u64) << 32) | cookie_lo as u64;
@@ -213,6 +440,7 @@ fn parse_msg(family: u8, proto: Protocol, payload: &[u8]) -> Option<SockInfo> {
         remote: (dst, dport),
         uid,
         inode,
+        interface,
         cookie,
         bytes,
     })
@@ -388,6 +616,136 @@ mod tests {
         for socket in &udp {
             assert!(listed(Protocol::Udp, socket.local_addr().unwrap().port()));
         }
+    }
+
+    #[test]
+    fn lookups_list_the_sockets_a_full_dump_lists() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (accepted, _) = server.accept().unwrap();
+        let endpoint = |address: std::net::SocketAddr| (address.ip(), address.port());
+        let ours = [
+            endpoint(server.local_addr().unwrap()),
+            endpoint(client.local_addr().unwrap()),
+        ];
+        // other tests open and close sockets meanwhile, so compare ours only
+        let key = |socket: &SockInfo| (socket.cookie, socket.inode, socket.local, socket.remote);
+        let mine = |sockets: &[SockInfo]| -> Vec<_> {
+            let mut mine: Vec<_> = sockets
+                .iter()
+                .filter(|socket| socket.is_tcp() && ours.contains(&socket.local))
+                .map(key)
+                .collect();
+            mine.sort();
+            mine
+        };
+
+        let mut sampler = Sampler::new();
+        let dumped = sampler.sample([], false);
+        assert_eq!(mine(&dumped).len(), 3);
+        let looked_up = sampler.sample([], false);
+        assert_eq!(sampler.until_full, Sampler::FULL_DUMP_EVERY - 2);
+        assert_eq!(mine(&looked_up), mine(&dumped));
+        let first_udp = looked_up.iter().position(|socket| !socket.is_tcp());
+        let tcp = &looked_up[..first_udp.unwrap_or(looked_up.len())];
+        assert!(tcp.iter().all(SockInfo::is_tcp));
+        let first_v6 = tcp.iter().position(|socket| socket.local.0.is_ipv6());
+        assert!(tcp[first_v6.unwrap_or(tcp.len())..]
+            .iter()
+            .all(|socket| socket.local.0.is_ipv6()));
+        let client_socket = looked_up
+            .iter()
+            .find(|socket| socket.local == ours[1])
+            .unwrap();
+        assert!(client_socket.bytes.is_some());
+
+        // a connection made since is listed once a state change names it
+        let second = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (_second_accepted, _) = server.accept().unwrap();
+        let flow = (
+            endpoint(second.local_addr().unwrap()),
+            endpoint(second.peer_addr().unwrap()),
+        );
+        let listed = |sockets: &[SockInfo]| sockets.iter().any(|socket| socket.local == flow.0);
+        assert!(!listed(&sampler.sample([], false)));
+        assert!(listed(&sampler.sample([flow], false)));
+        assert!(listed(&sampler.sample([], false)));
+
+        // a closed connection drops out once the kernel lets it go (a time
+        // wait socket stays, with no counters), and a full dump is asked for
+        drop(client);
+        drop(accepted);
+        let closed = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !sampler
+                .sample([], false)
+                .iter()
+                .any(|socket| socket.local == ours[1] && socket.bytes.is_some())
+        });
+        assert!(closed);
+        sampler.sample([], true);
+        assert_eq!(sampler.until_full, Sampler::FULL_DUMP_EVERY - 1);
+    }
+
+    #[test]
+    fn a_bare_lookup_skips_gone_sockets_and_listeners() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = server.local_addr().unwrap();
+        let bare = |local: (IpAddr, u16), remote: (IpAddr, u16)| TcpId {
+            local,
+            remote,
+            interface: 0,
+            cookie: NO_COOKIE,
+        };
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        let mut found = Vec::new();
+        let sock = NlSocket::open(NETLINK_INET_DIAG).unwrap();
+        lookup_tcp(
+            &sock,
+            &[
+                // lands on the listener of the port: not a connection
+                bare((local.ip(), local.port()), (loopback, 9)),
+                // nothing has this tuple
+                bare((loopback, 9), (loopback, 9)),
+            ],
+            &mut found,
+        )
+        .unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn lookups_answer_more_sockets_than_one_send_carries() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let clients: Vec<_> = (0..70)
+            .map(|_| std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap())
+            .collect();
+        let ids: Vec<_> = clients
+            .iter()
+            .map(|client| {
+                let local = client.local_addr().unwrap();
+                let remote = client.peer_addr().unwrap();
+                TcpId {
+                    local: (local.ip(), local.port()),
+                    remote: (remote.ip(), remote.port()),
+                    interface: 0,
+                    cookie: NO_COOKIE,
+                }
+            })
+            .collect();
+        let sock = NlSocket::open(NETLINK_INET_DIAG).unwrap();
+        let mut found = Vec::new();
+        lookup_tcp(&sock, &ids, &mut found).unwrap();
+        assert_eq!(found.len(), clients.len());
+        assert!(found.iter().all(|socket| socket.bytes.is_some()));
+        // a known cookie must match too
+        let stale = TcpId {
+            cookie: found[0].cookie ^ 1,
+            ..ids[0]
+        };
+        let mut none = Vec::new();
+        lookup_tcp(&sock, &[stale], &mut none).unwrap();
+        assert!(none.is_empty());
     }
 
     #[test]

@@ -1232,6 +1232,7 @@ mod packet_tests {
                 remote: (IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
                 uid: 0,
                 inode,
+                interface: 0,
                 cookie: 1,
                 bytes: None,
             }],
@@ -1287,6 +1288,7 @@ mod packet_tests {
             remote: (IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             uid: 0,
             inode,
+            interface: 0,
             cookie: 1,
             bytes: None,
         };

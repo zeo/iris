@@ -3,7 +3,9 @@
 //! processes resolve, from three background threads:
 //!
 //! - accounting polls sock_diag once a second and diffs each TCP socket's
-//!   tcp_info byte counters, attributing the delta to the owning pid; UDP bytes
+//!   tcp_info byte counters, attributing the delta to the owning pid. between
+//!   full dumps it looks up only the sockets it knows and the flows the TCP
+//!   state tracepoint reports (see [`sockets::Sampler`]); UDP bytes
 //!   come from conntrack where it is available. this feeds the identical
 //!   [`Aggregator`], so the service is unchanged
 //! - a sock_diag destroy subscription records the final counter delta when an
@@ -20,7 +22,7 @@ use crate::proc::{self, PidCache};
 use crate::sockets::{self, SockInfo};
 use crate::trace::{DatagramBytes, DatagramListener, FlowKey, FlowOwner, OwnerListener};
 use iris_core::{AdapterKind, Aggregator, Direction, Endpoint, Protocol};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,6 +84,7 @@ impl Monitor {
             .inspect_err(|error| tracing::warn!("event-backed UDP accounting unavailable: {error}"))
             .ok();
         let udp_events_active = Arc::new(AtomicBool::new(datagram_listener.is_some()));
+        let flows_reported = owner_listener.is_some();
         if close_listener.is_some() || owner_listener.is_some() || datagram_listener.is_some() {
             let stop = stop.clone();
             let wake = wake.clone();
@@ -111,7 +114,15 @@ impl Monitor {
             std::thread::Builder::new()
                 .name("iris-acct".into())
                 .spawn(move || {
-                    accounting_loop(stop, agg, shared, snapshots, tcp_rx, udp_events_active)
+                    accounting_loop(
+                        stop,
+                        agg,
+                        shared,
+                        snapshots,
+                        tcp_rx,
+                        udp_events_active,
+                        flows_reported,
+                    )
                 })?
         };
         threads.push(acct);
@@ -212,6 +223,7 @@ fn accounting_loop(
     snapshots: DnsMap,
     network_events: std::sync::mpsc::Receiver<NetworkEvent>,
     udp_events_active: Arc<AtomicBool>,
+    mut flows_reported: bool,
 ) {
     let AccountingShared {
         cache,
@@ -226,12 +238,35 @@ fn accounting_loop(
     let mut primed = false;
     let mut udp_event_was_active = udp_events_active.load(Ordering::Relaxed);
     let mut socket_owners = proc::SocketOwners::new();
+    let mut sampler = sockets::Sampler::new();
+    let mut opened = HashSet::new();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
-        // dump first, so every socket the dump lists already has its fd and
-        // the owner lookup only has to find the ones it has not seen before
-        let mut socks = sockets::dump_for_attribution();
+        let events: Vec<NetworkEvent> = network_events.try_iter().collect();
+        opened.clear();
+        let mut connecting = Vec::new();
+        for event in &events {
+            match event {
+                NetworkEvent::Flow(flow) if flow.local.1 == 0 => connecting.push(flow.remote),
+                NetworkEvent::Flow(flow) => {
+                    opened.insert((flow.local, flow.remote));
+                }
+                NetworkEvent::FlowsStopped => flows_reported = false,
+                _ => {}
+            }
+        }
+        // a connect is reported before its local port is chosen, so it can
+        // only be looked up once a later change names the port. one still
+        // waiting for that, such as a connection held for a prompt, takes a
+        // full dump to find, as it would show in a full dump
+        let unnamed_connect = connecting
+            .iter()
+            .any(|remote| !opened.iter().any(|(_, flow_remote)| flow_remote == remote));
+        let full = unnamed_connect || !flows_reported;
+        // sample first, so every socket listed already has its fd and the
+        // owner lookup only has to find the ones it has not seen before
+        let mut socks = sampler.sample(opened.iter().copied(), full);
         let owners = socket_owners.refresh(
             socks.iter().map(|socket| socket.inode as u64),
             proc::UNOWNED_RETRY,
@@ -241,7 +276,7 @@ fn accounting_loop(
         socks.retain(|socket| !socket.is_listener());
         dns::record_sockets(&snapshots, &socks, owners);
 
-        for event in network_events.try_iter() {
+        for event in events {
             match event {
                 NetworkEvent::Owner(owner) => {
                     let path = resolve_path(&cache, owner.pid).unwrap_or(owner.path);
@@ -272,6 +307,7 @@ fn accounting_loop(
                         record_recent_flow(&recent_flows, &owner.path, remote);
                     }
                 }
+                NetworkEvent::Flow(_) | NetworkEvent::FlowsStopped => {}
                 NetworkEvent::Datagram(bytes) => {
                     if bytes.sent != 0 || bytes.recv != 0 {
                         let path = resolve_path(&cache, bytes.pid).unwrap_or(bytes.path);
@@ -440,6 +476,10 @@ fn account_closed_tcp(
 
 enum NetworkEvent {
     Owner(FlowOwner),
+    /// a TCP state change, which may be a socket the accounting has not seen
+    Flow(FlowKey),
+    /// the TCP state tracepoint failed, so no more flows will be reported
+    FlowsStopped,
     Closed(SockInfo),
     Datagram(DatagramBytes),
 }
@@ -454,6 +494,7 @@ fn network_event_loop(
     sender: std::sync::mpsc::Sender<NetworkEvent>,
 ) {
     let mut found_owners = Vec::new();
+    let mut flows = Vec::new();
     let mut closed = Vec::new();
     let mut bytes = Vec::new();
     let mut polls: Vec<libc::pollfd> = Vec::new();
@@ -514,6 +555,9 @@ fn network_event_loop(
         if failed(owner_polls) {
             tracing::warn!("short TCP attribution stopped: its tracepoint failed");
             owners = None;
+            if sender.send(NetworkEvent::FlowsStopped).is_err() {
+                return;
+            }
         }
         if failed(close_polls) && closes.is_some() {
             tracing::warn!("TCP close accounting stopped: its subscription failed");
@@ -526,10 +570,15 @@ fn network_event_loop(
         }
 
         if let Some(listener) = owners.as_mut() {
-            listener.drain(&mut found_owners);
+            listener.drain(&mut found_owners, &mut flows);
         }
         for owner in found_owners.drain(..) {
             if sender.send(NetworkEvent::Owner(owner)).is_err() {
+                return;
+            }
+        }
+        for flow in flows.drain(..) {
+            if sender.send(NetworkEvent::Flow(flow)).is_err() {
                 return;
             }
         }
@@ -578,13 +627,15 @@ fn account_tcp(
     adapters: &AdapterMap,
     count_new: bool,
 ) {
-    // keep a vanished socket briefly so its asynchronous destroy event can
-    // still match the last owner and baseline if userspace scheduling lags
+    // keep a vanished socket's baseline until the next full dump, so its
+    // asynchronous destroy event can still match the last owner and baseline
+    // if userspace scheduling lags, and a socket a lookup missed but the full
+    // dump lists again is counted from where it was, not from zero
     let mut live: HashMap<u64, Baseline> = seen
         .iter()
         .filter_map(|(cookie, baseline)| {
             let missed = baseline.missed.saturating_add(1);
-            (missed <= 2).then_some((
+            (u32::from(missed) <= sockets::Sampler::FULL_DUMP_EVERY).then_some((
                 *cookie,
                 Baseline {
                     missed,
@@ -1036,6 +1087,7 @@ mod tests {
             remote: (IpAddr::from([198, 51, 100, 4]), 443),
             uid: 1000,
             inode: 0,
+            interface: 0,
             cookie: 9,
             bytes: Some((350, 600)),
         };
@@ -1058,6 +1110,7 @@ mod tests {
             remote: (IpAddr::from([198, 51, 100, 4]), 443),
             uid: 1000,
             inode: 0,
+            interface: 0,
             cookie: 9,
             bytes: Some((350, 600)),
         };

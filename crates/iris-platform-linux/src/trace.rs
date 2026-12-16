@@ -90,8 +90,10 @@ impl OwnerListener {
         self.rings.iter().map(|ring| ring.fd.as_raw_fd())
     }
 
-    /// read every waiting sample without blocking
-    pub fn drain(&mut self, owners: &mut Vec<FlowOwner>) {
+    /// read every waiting sample without blocking. `flows` gets the flow of
+    /// every state change, including a connect whose local port is not yet
+    /// chosen (port 0) and a change in softirq context, which has no owner
+    pub fn drain(&mut self, owners: &mut Vec<FlowOwner>, flows: &mut Vec<FlowKey>) {
         for ring in &mut self.rings {
             ring.drain(|sample| {
                 let Some((pid, raw)) = parse_sample(sample) else {
@@ -100,6 +102,10 @@ impl OwnerListener {
                 let Some(key) = self.fields.flow(raw) else {
                     return;
                 };
+                flows.push(key);
+                if key.local.1 == 0 {
+                    return;
+                }
                 let Some(path) = proc::image_path_of(pid) else {
                     return;
                 };
@@ -585,7 +591,7 @@ impl Fields {
         }
         let sport = read_u16(raw, self.sport)?;
         let dport = read_u16(raw, self.dport)?;
-        if sport == 0 || dport == 0 {
+        if dport == 0 {
             return None;
         }
         let (local, remote) = match read_u16(raw, self.family)? as i32 {
@@ -698,6 +704,39 @@ mod tests {
             }
         }
         assert_eq!((sent, recv), (2000, 2000));
+    }
+
+    // needs root and tracefs like the test above. a connection's state
+    // changes name both of its sockets, the accepted one included, whose
+    // changes run in softirq context with no owner to report
+    #[test]
+    fn owner_listener_reports_the_flows_of_both_ends() {
+        let Ok(mut listener) = OwnerListener::open() else {
+            return;
+        };
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = server.accept().unwrap();
+        let endpoint = |address: std::net::SocketAddr| (address.ip(), address.port());
+        let outbound = FlowKey {
+            local: endpoint(client.local_addr().unwrap()),
+            remote: endpoint(client.peer_addr().unwrap()),
+        };
+        let inbound = FlowKey {
+            local: outbound.remote,
+            remote: outbound.local,
+        };
+        let (mut owners, mut flows) = (Vec::new(), Vec::new());
+        for _ in 0..20 {
+            listener.drain(&mut owners, &mut flows);
+            if flows.contains(&outbound) && flows.contains(&inbound) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(flows.contains(&outbound));
+        assert!(flows.contains(&inbound));
+        assert!(owners.iter().all(|owner| owner.key.local.1 != 0));
     }
 
     #[test]

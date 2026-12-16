@@ -103,6 +103,7 @@ fn run_service() -> anyhow::Result<()> {
         ServiceExitCode::Win32(0),
     ))?;
 
+    let history = store.clone();
     let failed = rt.block_on(async {
         let engine = Engine::new();
         let (enrich, panels, supervisor) = crate::plugins::build(store.clone(), engine.clone());
@@ -140,6 +141,11 @@ fn run_service() -> anyhow::Result<()> {
             }
         }
     });
+
+    history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .write_unwritten();
 
     // a loaded packet driver must not outlive the engine; saved caps come back
     // at the next start

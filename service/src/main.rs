@@ -174,7 +174,7 @@ fn init_logging(to_file: bool) {
 fn run_console() -> anyhow::Result<()> {
     tracing::info!("iris-engine starting (console mode)");
     let rt = engine_runtime()?;
-    rt.block_on(run_engine())
+    rt.block_on(run_engine(std::future::pending()))
 }
 
 pub(crate) fn engine_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -216,9 +216,9 @@ pub(crate) fn open_rules(store: &Arc<Mutex<Store>>) -> anyhow::Result<Arc<Mutex<
 }
 
 /// the engine's async main: monitor, plugin host, and both IPC servers, run to
-/// the first one that ends. shared by the console path and the platform service
-/// hosts (SCM on Windows, systemd on Linux).
-pub(crate) async fn run_engine() -> anyhow::Result<()> {
+/// the first one that ends or until `stop` resolves. shared by the console path
+/// and the systemd host; the SCM host runs the same pieces in `svc.rs`.
+pub(crate) async fn run_engine(stop: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     paths::ensure_runtime_dirs()?;
     paths::ensure_data_dir()?;
@@ -229,12 +229,16 @@ pub(crate) async fn run_engine() -> anyhow::Result<()> {
     let (enrich, panels, supervisor) = plugins::build(store.clone(), engine.clone());
     let rules = open_rules(&store)?;
     monitor::spawn(engine.clone(), rules.clone(), store.clone(), enrich.clone());
-    tokio::select! {
+    let history = store.clone();
+    let ended = tokio::select! {
         r = server::serve(engine, rules.clone(), store.clone(), enrich, panels) => r,
         r = server::serve_admin(rules.clone(), store) => r,
         r = supervisor.serve() => r,
         r = watch_rules(rules) => r,
-    }
+        () = stop => Ok(()),
+    };
+    history.lock().unwrap_or_else(|error| error.into_inner()).write_unwritten();
+    ended
 }
 
 #[cfg(any(windows, target_os = "linux"))]

@@ -1,7 +1,8 @@
 //! SQLite-backed persistence for iris: the first-seen app registry (for "new
 //! app" alerts), per-minute usage rollups (for the Usage tab), and the durable
 //! alert log. one connection guarded by the service behind a mutex; the workload
-//! is a handful of writes per second and the occasional query.
+//! is a usage write a minute, the odd inventory or alert write, and the
+//! occasional query.
 
 use iris_core::{
     AdapterKind, Alert, AlertKind, AppId, BlockedConnection, Direction, Endpoint, Granularity,
@@ -9,6 +10,8 @@ use iris_core::{
     UsageBucket, UsageQuery,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
@@ -144,8 +147,112 @@ const BLOCKED_KEEP: i64 = 5000;
 /// bump when the schema changes; drives the migration ladder in [`Store::migrate`]
 const SCHEMA_VERSION: i64 = 10;
 
+const USAGE_UPSERT: &str = "INSERT INTO usage(path, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(path, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4";
+const ADAPTER_USAGE_UPSERT: &str =
+    "INSERT INTO adapter_usage(kind, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(kind, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4";
+const HOST_USAGE_UPSERT: &str =
+    "INSERT INTO host_usage(path, host, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(path, host, bucket) DO UPDATE SET sent = sent + ?4, recv = recv + ?5";
+
 pub struct Store {
     conn: Connection,
+    unwritten: RefCell<Unwritten>,
+}
+
+/// bytes counted into usage rows that already exist but not written yet.
+/// a row's first bytes go in with the tick that brings them, so a new app or
+/// host lands atomically with its inventory; later ticks only add to the
+/// counts here, and the counts reach SQLite once the minute ends, before
+/// anything reads usage, or when the store closes. a machine with steady
+/// traffic then writes each row once a minute instead of once a second
+#[derive(Default)]
+struct Unwritten {
+    /// the minute bucket of the app and adapter rows below
+    minute: i64,
+    usage: HashMap<String, (i64, i64)>,
+    adapters: HashMap<&'static str, (i64, i64)>,
+    /// the hour bucket of the host rows below, by app then host
+    hour: i64,
+    hosts: HashMap<String, HashMap<String, (i64, i64)>>,
+}
+
+fn add_bytes(counts: &mut (i64, i64), sent: u64, recv: u64) {
+    counts.0 = counts.0.saturating_add(sent as i64);
+    counts.1 = counts.1.saturating_add(recv as i64);
+}
+
+impl Unwritten {
+    fn counts(&self) -> impl Iterator<Item = &(i64, i64)> {
+        self.usage
+            .values()
+            .chain(self.adapters.values())
+            .chain(self.hosts.values().flat_map(HashMap::values))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.counts().all(|counts| *counts == (0, 0))
+    }
+
+    fn write(&self, conn: &Connection) -> rusqlite::Result<()> {
+        fn unwritten<K>((_, counts): &(K, &(i64, i64))) -> bool {
+            **counts != (0, 0)
+        }
+        let mut usage = self.usage.iter().filter(unwritten).peekable();
+        if usage.peek().is_some() {
+            let mut statement = conn.prepare_cached(USAGE_UPSERT)?;
+            for (path, (sent, recv)) in usage {
+                statement.execute(params![path, self.minute, sent, recv])?;
+            }
+        }
+        let mut adapters = self.adapters.iter().filter(unwritten).peekable();
+        if adapters.peek().is_some() {
+            let mut statement = conn.prepare_cached(ADAPTER_USAGE_UPSERT)?;
+            for (kind, (sent, recv)) in adapters {
+                statement.execute(params![kind, self.minute, sent, recv])?;
+            }
+        }
+        let mut hosts = self
+            .hosts
+            .iter()
+            .flat_map(|(path, hosts)| hosts.iter().map(move |host| (path, host)))
+            .filter(|(_, host)| unwritten(host))
+            .peekable();
+        if hosts.peek().is_some() {
+            let mut statement = conn.prepare_cached(HOST_USAGE_UPSERT)?;
+            for (path, (host, (sent, recv))) in hosts {
+                statement.execute(params![path, host, self.hour, sent, recv])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// everything held so far is now in SQLite
+    fn written(&mut self) {
+        for counts in self
+            .usage
+            .values_mut()
+            .chain(self.adapters.values_mut())
+            .chain(self.hosts.values_mut().flat_map(HashMap::values_mut))
+        {
+            *counts = (0, 0);
+        }
+    }
+
+    /// start gathering for a new minute once the last one is written; host
+    /// rows stay known until their hour ends
+    fn roll(&mut self, minute: i64) {
+        self.written();
+        self.minute = minute;
+        self.usage.clear();
+        self.adapters.clear();
+        let hour = Granularity::Hour.bucket_start(minute as u64) as i64;
+        if hour != self.hour {
+            self.hour = hour;
+            self.hosts.clear();
+        }
+    }
 }
 
 /// the user's persisted consent for one plugin: the capability and egress sets
@@ -195,7 +302,10 @@ impl Store {
         // under WAL this stays consistent through a crash or power loss and only
         // risks the last few commits, while dropping the fsync from every tick
         conn.pragma_update(None, "synchronous", "NORMAL").ok();
-        let store = Store { conn };
+        let store = Store {
+            conn,
+            unwritten: RefCell::default(),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -208,6 +318,7 @@ impl Store {
     pub fn open_in_memory() -> rusqlite::Result<Store> {
         let store = Store {
             conn: Connection::open_in_memory()?,
+            unwritten: RefCell::default(),
         };
         store.migrate()?;
         Ok(store)
@@ -384,146 +495,230 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// persist one monitor tick in a single transaction and return newly seen apps
+    /// persist one monitor tick and return newly seen apps
     pub fn record_tick(&mut self, tick: &StatsTick) -> Vec<AppId> {
-        match self.record_tick_transaction(tick) {
+        let minute = Granularity::Minute.bucket_start(tick.at_ms) as i64;
+        match self.record_tick_transaction(tick, minute) {
             Ok(apps) => apps,
             Err(error) => {
                 tracing::warn!("could not record monitor tick: {error}");
+                // a failed write of the last minute's counts must not block
+                // every later tick, so they go with the failed transaction
+                let unwritten = self.unwritten.get_mut();
+                if unwritten.minute != minute {
+                    *unwritten = Unwritten::default();
+                }
                 Vec::new()
             }
         }
     }
 
-    fn record_tick_transaction(&mut self, tick: &StatsTick) -> rusqlite::Result<Vec<AppId>> {
+    fn record_tick_transaction(
+        &mut self,
+        tick: &StatsTick,
+        minute: i64,
+    ) -> rusqlite::Result<Vec<AppId>> {
+        let unwritten = self.unwritten.get_mut();
+        let ended = unwritten.minute != minute;
         // A quiet tick can still contain idle adapters and offline processes
         // in their grace period. None of those rows touch the database.
-        let mut adapters = tick
+        let (adapters_known, adapters_new): (Vec<&iris_core::AdapterSample>, Vec<_>) = tick
             .adapters
             .iter()
             .filter(|a| a.rate_sent != 0 || a.rate_recv != 0)
-            .peekable();
-        let mut traffic = tick
+            .partition(|a| !ended && unwritten.adapters.contains_key(a.kind.as_str()));
+        let (traffic_known, traffic_new): (Vec<&iris_core::AppSample>, Vec<_>) = tick
             .apps
             .iter()
             .filter(|a| a.rate_sent != 0 || a.rate_recv != 0)
-            .peekable();
+            .partition(|a| !ended && unwritten.usage.contains_key(a.app.as_str()));
         let mut online = tick.apps.iter().filter(|a| a.online).peekable();
-        if adapters.peek().is_none() && traffic.peek().is_none() && online.peek().is_none() {
-            return Ok(Vec::new());
-        }
-
-        // A tick with only online apps may read before its first write.
-        // Reserve the writer up front rather than upgrading a WAL snapshot.
-        let transaction = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let bucket = Granularity::Minute.bucket_start(tick.at_ms) as i64;
-
-        if adapters.peek().is_some() {
-            let mut statement = transaction.prepare_cached(
-                "INSERT INTO adapter_usage(kind, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(kind, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4",
-            )?;
-            for adapter in adapters {
-                statement.execute(params![
-                    adapter.kind.as_str(),
-                    bucket,
-                    adapter.rate_sent as i64,
-                    adapter.rate_recv as i64
-                ])?;
-            }
-        }
-
-        if traffic.peek().is_some() {
-            let mut statement = transaction.prepare_cached(
-                "INSERT INTO usage(path, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(path, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4",
-            )?;
-            for app in traffic {
-                statement.execute(params![
-                    app.app.as_str(),
-                    bucket,
-                    app.rate_sent as i64,
-                    app.rate_recv as i64
-                ])?;
-            }
-        }
+        let flush = ended && !unwritten.is_empty();
 
         let mut fresh = Vec::new();
-        if online.peek().is_some() {
-            let stale_before = tick.at_ms.saturating_sub(LAST_SEEN_WRITE_INTERVAL_MS) as i64;
-            // Most online apps are unchanged for 59 of every 60 ticks. One
-            // indexed read avoids trying two writes for each of those apps.
-            let mut lookup = transaction.prepare_cached(
-                "SELECT last_seen, name IS ?2 FROM apps WHERE path = ?1",
-            )?;
-            let mut insert = transaction.prepare_cached(
-                "INSERT OR IGNORE INTO apps(path, first_seen, name, last_seen)
-                 VALUES (?1, ?2, ?3, ?2)",
-            )?;
-            let mut refresh = transaction.prepare_cached(
-                "UPDATE apps SET last_seen = ?3, name = COALESCE(?2, name) WHERE path = ?1",
-            )?;
-            for app in online {
-                let path = app.app.as_str();
-                let name = app.name.as_deref();
-                let known = lookup
-                    .query_row(params![path, name], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
-                    })
-                    .optional()?;
-                if let Some((last_seen, same_name)) = known {
-                    let seen = if last_seen <= stale_before {
-                        tick.at_ms as i64
-                    } else if name.is_some() && !same_name {
-                        last_seen
-                    } else {
-                        continue;
-                    };
-                    refresh.execute(params![path, name, seen])?;
-                } else if insert.execute(params![path, tick.at_ms as i64, name])? > 0 {
-                    fresh.push(app.app.clone());
+        if flush || !adapters_new.is_empty() || !traffic_new.is_empty() || online.peek().is_some() {
+            // A tick with only online apps may read before its first write.
+            // Reserve the writer up front rather than upgrading a WAL snapshot.
+            let transaction = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if flush {
+                unwritten.write(&transaction)?;
+            }
+
+            if !adapters_new.is_empty() {
+                let mut statement = transaction.prepare_cached(ADAPTER_USAGE_UPSERT)?;
+                for adapter in &adapters_new {
+                    statement.execute(params![
+                        adapter.kind.as_str(),
+                        minute,
+                        adapter.rate_sent as i64,
+                        adapter.rate_recv as i64
+                    ])?;
                 }
             }
+
+            if !traffic_new.is_empty() {
+                let mut statement = transaction.prepare_cached(USAGE_UPSERT)?;
+                for app in &traffic_new {
+                    statement.execute(params![
+                        app.app.as_str(),
+                        minute,
+                        app.rate_sent as i64,
+                        app.rate_recv as i64
+                    ])?;
+                }
+            }
+
+            if online.peek().is_some() {
+                let stale_before = tick.at_ms.saturating_sub(LAST_SEEN_WRITE_INTERVAL_MS) as i64;
+                // Most online apps are unchanged for 59 of every 60 ticks. One
+                // indexed read avoids trying two writes for each of those apps.
+                let mut lookup = transaction.prepare_cached(
+                    "SELECT last_seen, name IS ?2 FROM apps WHERE path = ?1",
+                )?;
+                let mut insert = transaction.prepare_cached(
+                    "INSERT OR IGNORE INTO apps(path, first_seen, name, last_seen)
+                     VALUES (?1, ?2, ?3, ?2)",
+                )?;
+                let mut refresh = transaction.prepare_cached(
+                    "UPDATE apps SET last_seen = ?3, name = COALESCE(?2, name) WHERE path = ?1",
+                )?;
+                for app in online {
+                    let path = app.app.as_str();
+                    let name = app.name.as_deref();
+                    let known = lookup
+                        .query_row(params![path, name], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                        })
+                        .optional()?;
+                    if let Some((last_seen, same_name)) = known {
+                        let seen = if last_seen <= stale_before {
+                            tick.at_ms as i64
+                        } else if name.is_some() && !same_name {
+                            last_seen
+                        } else {
+                            continue;
+                        };
+                        refresh.execute(params![path, name, seen])?;
+                    } else if insert.execute(params![path, tick.at_ms as i64, name])? > 0 {
+                        fresh.push(app.app.clone());
+                    }
+                }
+            }
+
+            transaction.commit()?;
         }
 
-        transaction.commit()?;
+        if ended {
+            unwritten.roll(minute);
+        }
+        for adapter in adapters_new {
+            unwritten.adapters.insert(adapter.kind.as_str(), (0, 0));
+        }
+        for adapter in adapters_known {
+            if let Some(counts) = unwritten.adapters.get_mut(adapter.kind.as_str()) {
+                add_bytes(counts, adapter.rate_sent, adapter.rate_recv);
+            }
+        }
+        for app in traffic_new {
+            unwritten.usage.insert(app.app.0.clone(), (0, 0));
+        }
+        for app in traffic_known {
+            if let Some(counts) = unwritten.usage.get_mut(app.app.as_str()) {
+                add_bytes(counts, app.rate_sent, app.rate_recv);
+            }
+        }
         Ok(fresh)
     }
 
     /// add one tick's per-host traffic to the current hour's buckets
     pub fn record_host_usage(&mut self, at_ms: u64, rows: &[HostUsage]) {
-        if rows.is_empty() {
+        let hour = Granularity::Hour.bucket_start(at_ms) as i64;
+        if self.unwritten.get_mut().hour != hour {
+            self.write_unwritten();
+            let unwritten = self.unwritten.get_mut();
+            unwritten.hour = hour;
+            unwritten.hosts.clear();
+        }
+        let unwritten = self.unwritten.get_mut();
+        let (known, new): (Vec<&HostUsage>, Vec<_>) = rows
+            .iter()
+            .filter(|row| row.bytes.total() != 0)
+            .partition(|row| {
+                unwritten
+                    .hosts
+                    .get(row.app.as_str())
+                    .is_some_and(|hosts| hosts.contains_key(&row.host))
+            });
+        if !new.is_empty() {
+            let result = (|| -> rusqlite::Result<()> {
+                let transaction = self.conn.transaction()?;
+                {
+                    let mut statement = transaction.prepare_cached(HOST_USAGE_UPSERT)?;
+                    for row in &new {
+                        statement.execute(params![
+                            row.app.as_str(),
+                            row.host,
+                            hour,
+                            row.bytes.sent as i64,
+                            row.bytes.recv as i64
+                        ])?;
+                    }
+                }
+                transaction.commit()
+            })();
+            if let Err(error) = result {
+                tracing::warn!("could not record host usage: {error}");
+                return;
+            }
+            for row in new {
+                unwritten
+                    .hosts
+                    .entry(row.app.0.clone())
+                    .or_default()
+                    .insert(row.host.clone(), (0, 0));
+            }
+        }
+        for row in known {
+            if let Some(counts) = unwritten
+                .hosts
+                .get_mut(row.app.as_str())
+                .and_then(|hosts| hosts.get_mut(&row.host))
+            {
+                add_bytes(counts, row.bytes.sent, row.bytes.recv);
+            }
+        }
+    }
+
+    /// write the usage counts gathered since the last write. reads call this
+    /// first, so they always see every byte recorded
+    pub fn write_unwritten(&self) {
+        let mut unwritten = self.unwritten.borrow_mut();
+        if unwritten.is_empty() {
             return;
         }
-        let bucket = Granularity::Hour.bucket_start(at_ms) as i64;
-        let result = (|| -> rusqlite::Result<()> {
-            let transaction = self.conn.transaction()?;
-            {
-                let mut statement = transaction.prepare_cached(
-                    "INSERT INTO host_usage(path, host, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(path, host, bucket) DO UPDATE SET sent = sent + ?4, recv = recv + ?5",
-                )?;
-                for row in rows.iter().filter(|row| row.bytes.total() != 0) {
-                    statement.execute(params![
-                        row.app.as_str(),
-                        row.host,
-                        bucket,
-                        row.bytes.sent as i64,
-                        row.bytes.recv as i64
-                    ])?;
-                }
-            }
+        let result = self.conn.unchecked_transaction().and_then(|transaction| {
+            unwritten.write(&transaction)?;
             transaction.commit()
-        })();
-        if let Err(error) = result {
-            tracing::warn!("could not record host usage: {error}");
+        });
+        match result {
+            Ok(()) => unwritten.written(),
+            Err(error) => {
+                tracing::warn!("could not write usage: {error}");
+                let (minute, hour) = (unwritten.minute, unwritten.hour);
+                *unwritten = Unwritten {
+                    minute,
+                    hour,
+                    ..Unwritten::default()
+                };
+            }
         }
     }
 
     /// bytes per app and host over a window, biggest first, for one app or all
     pub fn host_usage(&self, app: Option<&AppId>, from_ms: u64, to_ms: u64) -> Vec<HostUsage> {
+        self.write_unwritten();
         let row = |r: &rusqlite::Row| {
             let path: String = r.get(0)?;
             let host: String = r.get(1)?;
@@ -580,6 +775,7 @@ impl Store {
     /// accumulate one app's distinct hosts directly from SQLite. a failed read
     /// returns the default instead of a partial result, just like [`Self::hosts_for`].
     pub fn fold_hosts<T: Default>(&self, app: &AppId, mut add: impl FnMut(&mut T, &str)) -> T {
+        self.write_unwritten();
         self.conn
             .prepare_cached("SELECT DISTINCT host FROM host_usage WHERE path = ?1")
             .and_then(|mut statement| {
@@ -641,8 +837,7 @@ impl Store {
         }
         let bucket = Granularity::Minute.bucket_start(at_ms) as i64;
         if let Err(e) = self.conn.execute(
-            "INSERT INTO usage(path, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(path, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4",
+            USAGE_UPSERT,
             params![path, bucket, sent as i64, recv as i64],
         ) {
             tracing::warn!("could not record usage for {path}: {e}");
@@ -656,8 +851,7 @@ impl Store {
         }
         let bucket = Granularity::Minute.bucket_start(at_ms) as i64;
         if let Err(e) = self.conn.execute(
-            "INSERT INTO adapter_usage(kind, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(kind, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4",
+            ADAPTER_USAGE_UPSERT,
             params![kind.as_str(), bucket, sent as i64, recv as i64],
         ) {
             tracing::warn!("could not record adapter usage: {e}");
@@ -670,6 +864,7 @@ impl Store {
         from_ms: u64,
         to_ms: u64,
     ) -> Vec<(AdapterKind, iris_core::ByteCounts)> {
+        self.write_unwritten();
         let mut stmt = match self.conn.prepare(
             "SELECT kind, SUM(sent), SUM(recv) FROM adapter_usage
              WHERE bucket >= ?1 AND bucket < ?2 GROUP BY kind
@@ -713,6 +908,7 @@ impl Store {
     fn read_usage(&self, q: &UsageQuery, limit: usize) -> Option<Vec<UsageBucket>> {
         use std::collections::BTreeMap;
 
+        self.write_unwritten();
         // Walk usage_bucket (or the app's primary-key range) in time order.
         // Sorting every raw minute by path and derived interval in SQLite
         // otherwise spills weeks of history to a temporary file.
@@ -827,6 +1023,7 @@ impl Store {
 
     /// bytes sent and received over a window by one app, or by every app
     pub fn usage_bytes(&self, app: Option<&AppId>, from_ms: u64, to_ms: u64) -> u64 {
+        self.write_unwritten();
         let (from, to) = (from_ms.min(i64::MAX as u64) as i64, to_ms.min(i64::MAX as u64) as i64);
         let total = match app {
             Some(app) => self.conn.query_row(
@@ -845,6 +1042,7 @@ impl Store {
 
     /// total bytes per app over a window, biggest first (for the Usage table)
     pub fn usage_totals(&self, from_ms: u64, to_ms: u64) -> Vec<(AppId, iris_core::ByteCounts)> {
+        self.write_unwritten();
         let mut stmt = match self.conn.prepare(
             "SELECT path, SUM(sent), SUM(recv) FROM usage
              WHERE bucket >= ?1 AND bucket < ?2 GROUP BY path
@@ -1013,6 +1211,7 @@ impl Store {
 
     /// drop usage buckets older than the cutoff to bound the file
     pub fn prune_usage(&self, older_than_ms: u64) {
+        self.write_unwritten();
         if let Err(e) = self.conn.execute(
             "DELETE FROM usage WHERE bucket < ?1",
             params![older_than_ms as i64],
@@ -1354,6 +1553,12 @@ impl Store {
             .ok()
             .flatten()
             .map(|v| v as u64)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.write_unwritten();
     }
 }
 
@@ -1849,6 +2054,111 @@ mod tests {
         assert!(s.usage_totals(0, 60_000).is_empty());
         assert!(s.adapter_usage_totals(0, 60_000).is_empty());
         assert!(s.list_apps().is_empty());
+    }
+
+    #[test]
+    fn steady_traffic_reaches_sqlite_once_a_minute_and_reads_see_every_byte() {
+        let mut s = Store::open_in_memory().unwrap();
+        let written = |s: &Store, table: &str| -> Vec<(String, i64, i64, i64)> {
+            let column = if table == "usage" { "path" } else { "kind" };
+            s.conn
+                .prepare(&format!(
+                    "SELECT {column}, bucket, sent, recv FROM {table} ORDER BY bucket"
+                ))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let row = |name: &str, bucket, sent, recv| (name.to_owned(), bucket, sent, recv);
+        let busy = |at| {
+            tick(
+                at,
+                vec![app("c:/x.exe", None, false, 10, 20)],
+                vec![adapter(AdapterKind::Wifi, 1, 2)],
+            )
+        };
+        for at in [1_000, 2_000, 3_000] {
+            assert!(s.record_tick(&busy(at)).is_empty());
+        }
+        assert_eq!(written(&s, "usage"), [row("c:/x.exe", 0, 10, 20)]);
+        assert_eq!(written(&s, "adapter_usage"), [row("wifi", 0, 1, 2)]);
+
+        assert_eq!(s.usage_bytes(None, 0, 60_000), 90);
+        assert_eq!(written(&s, "usage"), [row("c:/x.exe", 0, 30, 60)]);
+        assert_eq!(written(&s, "adapter_usage"), [row("wifi", 0, 3, 6)]);
+
+        s.record_tick(&busy(4_000));
+        s.record_tick(&busy(5_000));
+        assert_eq!(written(&s, "usage"), [row("c:/x.exe", 0, 30, 60)]);
+        s.record_tick(&tick(61_000, Vec::new(), Vec::new()));
+        assert_eq!(written(&s, "usage"), [row("c:/x.exe", 0, 50, 100)]);
+        assert_eq!(written(&s, "adapter_usage"), [row("wifi", 0, 5, 10)]);
+
+        s.record_tick(&busy(62_000));
+        s.record_tick(&busy(63_000));
+        assert_eq!(
+            written(&s, "usage"),
+            [row("c:/x.exe", 0, 50, 100), row("c:/x.exe", 60_000, 10, 20)]
+        );
+        assert_eq!(s.usage_bytes(None, 60_000, 120_000), 60);
+    }
+
+    #[test]
+    fn host_counts_wait_for_a_read_and_a_new_hour_writes_the_last() {
+        use iris_core::{ByteCounts, HostUsage};
+        let mut s = Store::open_in_memory().unwrap();
+        let app = AppId::from_path("c:/x.exe");
+        let row = |host: &str, recv| HostUsage {
+            app: app.clone(),
+            host: host.into(),
+            bytes: ByteCounts { sent: 1, recv },
+        };
+        let written = |s: &Store| -> Vec<(String, i64, i64)> {
+            s.conn
+                .prepare("SELECT host, bucket, recv FROM host_usage ORDER BY bucket, host")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let hour = 3_600_000;
+        s.record_host_usage(5, &[row("a.example", 10)]);
+        s.record_host_usage(1_000, &[row("a.example", 20), row("b.example", 1)]);
+        assert_eq!(
+            written(&s),
+            [("a.example".into(), 0, 10), ("b.example".into(), 0, 1)]
+        );
+        s.record_host_usage(2_000, &[row("a.example", 30)]);
+        s.record_host_usage(hour, &[row("a.example", 5)]);
+        assert_eq!(
+            written(&s),
+            [
+                ("a.example".into(), 0, 60),
+                ("b.example".into(), 0, 1),
+                ("a.example".into(), hour as i64, 5)
+            ]
+        );
+        s.record_host_usage(hour + 1_000, &[row("a.example", 7)]);
+        assert_eq!(s.host_usage(Some(&app), hour, 2 * hour)[0].bytes.recv, 12);
+    }
+
+    #[test]
+    fn closing_the_store_writes_what_it_still_holds() {
+        let dir = std::env::temp_dir().join(format!("iris-store-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iris.db");
+        let busy = |at| tick(at, vec![app("c:/x.exe", None, true, 10, 20)], Vec::new());
+        {
+            let mut s = Store::open(&path).unwrap();
+            for at in [1_000, 2_000, 3_000] {
+                s.record_tick(&busy(at));
+            }
+        }
+        assert_eq!(Store::open(&path).unwrap().usage_bytes(None, 0, 60_000), 90);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

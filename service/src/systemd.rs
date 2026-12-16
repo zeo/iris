@@ -29,17 +29,13 @@ pub fn run() -> anyhow::Result<()> {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
-        tokio::select! {
-            r = crate::run_engine() => r,
-            _ = term.recv() => {
-                tracing::info!("SIGTERM received, shutting down");
-                Ok(())
+        crate::run_engine(async move {
+            tokio::select! {
+                _ = term.recv() => tracing::info!("SIGTERM received, shutting down"),
+                _ = int.recv() => tracing::info!("SIGINT received, shutting down"),
             }
-            _ = int.recv() => {
-                tracing::info!("SIGINT received, shutting down");
-                Ok(())
-            }
-        }
+        })
+        .await
     })
 }
 

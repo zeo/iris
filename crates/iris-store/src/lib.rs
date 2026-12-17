@@ -170,9 +170,10 @@ pub struct Store {
 /// bytes counted into usage rows that already exist but not written yet.
 /// a row's first bytes go in with the tick that brings them, so a new app or
 /// host lands atomically with its inventory; later ticks only add to the
-/// counts here, and the counts reach SQLite once the minute ends, before
-/// anything reads usage, or when the store closes. a machine with steady
-/// traffic then writes each row once a minute instead of once a second
+/// counts here, and the counts reach SQLite once the minute ends, before a
+/// read of the usage tables (usage_bytes adds them instead), or when the
+/// store closes. a machine with steady traffic then writes each row once a
+/// minute instead of once a second
 #[derive(Default)]
 struct Unwritten {
     /// the minute bucket of the app and adapter rows below
@@ -1035,11 +1036,22 @@ impl Store {
         }
     }
 
-    /// bytes sent and received over a window by one app, or by every app
+    /// bytes sent and received over a window by one app, or by every app.
+    /// the quota check asks every 10 s, so the counts not written yet are
+    /// added here rather than written early
     pub fn usage_bytes(&self, app: Option<&AppId>, from_ms: u64, to_ms: u64) -> u64 {
-        self.write_unwritten();
         let (from, to) = (from_ms.min(i64::MAX as u64) as i64, to_ms.min(i64::MAX as u64) as i64);
-        let total = match app {
+        let unwritten = self.unwritten.borrow();
+        let held = if (from..to).contains(&unwritten.minute) {
+            let bytes = |(sent, recv): &(i64, i64)| sent.saturating_add(*recv);
+            match app {
+                Some(app) => unwritten.usage.get(app.as_str()).map_or(0, bytes),
+                None => unwritten.usage.values().map(bytes).fold(0, i64::saturating_add),
+            }
+        } else {
+            0
+        };
+        let stored = match app {
             Some(app) => self.conn.query_row(
                 "SELECT COALESCE(SUM(sent + recv), 0) FROM usage WHERE path = ?1 AND bucket >= ?2 AND bucket < ?3",
                 params![app.as_str(), from, to],
@@ -1051,7 +1063,7 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             ),
         };
-        total.map_or(0, |total| total.max(0) as u64)
+        stored.map_or(0, |stored| stored.saturating_add(held).max(0) as u64)
     }
 
     /// total bytes per app over a window, biggest first (for the Usage table)
@@ -2122,6 +2134,12 @@ mod tests {
         assert_eq!(written(&s, "adapter_usage"), [row("wifi", 0, 1, 2)]);
 
         assert_eq!(s.usage_bytes(None, 0, 60_000), 90);
+        assert_eq!(s.usage_bytes(Some(&AppId::from_path("c:/x.exe")), 0, 60_000), 90);
+        assert_eq!(s.usage_bytes(Some(&AppId::from_path("c:/y.exe")), 0, 60_000), 0);
+        assert_eq!(s.usage_bytes(None, 60_000, 120_000), 0);
+        assert_eq!(written(&s, "usage"), [row("c:/x.exe", 0, 10, 20)]);
+
+        assert_eq!(s.usage_totals(0, 60_000)[0].1.recv, 60);
         assert_eq!(written(&s, "usage"), [row("c:/x.exe", 0, 30, 60)]);
         assert_eq!(written(&s, "adapter_usage"), [row("wifi", 0, 3, 6)]);
 

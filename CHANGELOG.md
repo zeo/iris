@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### Changed
+- The desktop host runs on ceri instead of Tauri: windows, tray, commands, events, dialogs and the single-instance check.
+- The devtools port is served only by builds made with the devtools feature, so no local process can drive a shipped Iris.
+- Linux: the engine sleeps until a packet, event or stop arrives instead of waking every second, filters socket tracepoints in the kernel, looks up only known TCP sockets, and reads service units only for listed apps.
+- SQLite is built without its unused modules and up-front page cache, its cache is capped at 256 KB, and usage counts are written once a minute instead of every tick.
+- The interface skips unchanged Activity, Graph, Protect and Alerts rows on each tick, pauses hidden panels and charts, and reuses chart bitmaps while resizing.
+- The bundled country database stays out of the Windows heap, and the app runtime uses two worker threads.
+
+### Fixed
+- Live telemetry resumes right away after the system clock moves backward.
+- Usage rows and CSV exports stay tied to the current selection.
+- Protect refreshes on every reconnect and ignores superseded reads.
+- A connection card drags by its header again, with its dismiss button still clickable.
+- Stalled IPC readers are released when their session ends.
+
 ## [0.2.5] - 2026-11-20
 
 ### Fixed

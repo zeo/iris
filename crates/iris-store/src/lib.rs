@@ -17,6 +17,12 @@ use std::path::Path;
 
 const LAST_SEEN_WRITE_INTERVAL_MS: u64 = 60_000;
 
+/// SQLite's default page cache is 2 MB, which the integrity check at open fills
+/// on any history over that size and keeps for the life of the engine. the tick
+/// path touches a few dozen pages, and the usage scans of a long history read
+/// far more than 2 MB, so at the default they already come from the OS file cache
+const PAGE_CACHE_KIB: i64 = 256;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS apps (
     path TEXT PRIMARY KEY,
@@ -328,7 +334,7 @@ impl Store {
     /// loss leaves SQLITE_CORRUPT) set the bad file aside and start fresh, so a
     /// corrupt history never degrades every read and write to a silent no-op.
     fn open_checked(path: &Path) -> rusqlite::Result<Connection> {
-        let conn = Connection::open(path)?;
+        let conn = Self::open_file(path)?;
         let ok = conn
             .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
             .map(|s| s == "ok")
@@ -347,7 +353,15 @@ impl Store {
         // clear the WAL/SHM siblings so the fresh db does not inherit them
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
-        Connection::open(path)
+        Self::open_file(path)
+    }
+
+    fn open_file(path: &Path) -> rusqlite::Result<Connection> {
+        let conn = Connection::open(path)?;
+        // a negative size is in KiB. a corrupt file can fail this too, and then
+        // fails the integrity check and is replaced
+        conn.pragma_update(None, "cache_size", -PAGE_CACHE_KIB).ok();
+        Ok(conn)
     }
 
     /// apply schema migrations in order, stamping PRAGMA user_version so an
@@ -1571,6 +1585,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("iris.db")).unwrap();
         assert!(!store.in_memory());
+        let cache: i64 = store
+            .conn
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache, -PAGE_CACHE_KIB);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_is_set_aside_and_replaced() {
+        let dir = std::env::temp_dir().join(format!("iris-store-garbage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iris.db");
+        std::fs::write(&path, [0x5a; 8192]).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert!(!store.in_memory());
+        assert!(store.ensure_app("c:/x.exe", None, 1));
+        assert_eq!(
+            std::fs::read(path.with_extension("db.corrupt")).unwrap(),
+            [0x5a; 8192]
+        );
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }

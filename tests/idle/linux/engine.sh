@@ -10,13 +10,16 @@
 # unshare (util-linux), python3 and nft. set PROBE to a command to run
 # against the engine ($E) just before the window, e.g. an strace attach, and
 # CHATTER to a number of unix socket messages per second for a busy desktop.
+# the engine gets the GLIBC_TUNABLES the systemd unit sets; set TUNABLES to
+# override them (TUNABLES= runs it with glibc's defaults)
 set -euo pipefail
 BIN=$(realpath "$1"); SECS=${2:-60}; NPROC=${3:-250}; FDS=${4:-40}
 DIR=$(cd "$(dirname "$0")" && pwd)
+TUNABLES=${TUNABLES-$(sed -n 's/^Environment=GLIBC_TUNABLES=//p' "$DIR/../../../service/src/systemd.rs")}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cp "$(command -v nft)" "$WORK/nft.real"
-export BIN SECS NPROC FDS DIR WORK PROBE="${PROBE:-}" CHATTER="${CHATTER:-0}"
+export BIN SECS NPROC FDS DIR WORK TUNABLES PROBE="${PROBE:-}" CHATTER="${CHATTER:-0}"
 unshare -n -p -f --mount-proc bash -c '
 set -u
 # the engine needs its sandbox account and state dirs; keep them in scratch
@@ -35,7 +38,7 @@ sleep 4
 nfds=$(ls /proc/*/fd 2>/dev/null | wc -l)
 ntcp=$(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -vc local_address || true)
 nprocs=$(ls -d /proc/[0-9]* | wc -l)
-NFT_REAL="$WORK/nft.real" RUST_LOG=${RUST_LOG:-warn} "$BIN" --console >"$WORK/engine.log" 2>&1 & E=$!
+GLIBC_TUNABLES="$TUNABLES" NFT_REAL="$WORK/nft.real" RUST_LOG=${RUST_LOG:-warn} "$BIN" --console >"$WORK/engine.log" 2>&1 & E=$!
 sleep 15
 [ -n "$PROBE" ] && eval "$PROBE"
 read -r -a a < /proc/$E/stat; t0=$((a[13]+a[14]))

@@ -78,6 +78,9 @@ RuntimeDirectoryMode=0755
 StateDirectory=iris
 StateDirectoryMode=0711
 UMask=0077
+# one malloc arena and no per-thread cache: each idle engine thread otherwise
+# keeps its own freed memory resident, about 200 KB across the process
+Environment=GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.tcache_count=0
 # the engine drops privilege only for plugin children; it needs root itself for
 # netlink, NFQUEUE, nftables, and reading other processes' executables
 NoNewPrivileges=false

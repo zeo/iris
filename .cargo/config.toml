@@ -1,5 +1,8 @@
 # the store uses none of SQLite's full-text search, R-Tree or dbstat modules,
 # which rusqlite's bundled build otherwise compiles in and registers on every
 # connection open (about 0.5 MB of engine code)
+# PCACHE_INITSZ=0: each page cache otherwise mallocs 20 pages up front and
+# writes a header into every one, so about 85 KB per open cache stays
+# resident even while it holds fewer pages
 [env]
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_DEFAULT_PCACHE_INITSZ=0"

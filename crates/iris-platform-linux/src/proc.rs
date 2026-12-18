@@ -63,7 +63,11 @@ pub fn image_path_of(pid: u32) -> Option<String> {
     if let Some(stripped) = s.strip_suffix(" (deleted)") {
         s = stripped.to_string();
     }
-    if let Ok(environ) = fs::read(format!("/proc/{pid}/environ")) {
+    // a claim only holds for a binary under a .mount_ directory, so any other
+    // process skips reading its whole environment
+    let environ =
+        appimage_mount(Path::new(&s)).and_then(|_| fs::read(format!("/proc/{pid}/environ")).ok());
+    if let Some(environ) = environ {
         if let Some(claim) = appimage_from_environ(Path::new(&s), &environ) {
             if is_appimage_mount(pid, claim.appdir)
                 && fs::metadata(claim.appimage).is_ok_and(|metadata| metadata.is_file())

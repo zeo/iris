@@ -1,6 +1,7 @@
 //! the Linux byte monitor, the counterpart to the Windows ETW monitor. it fills
 //! the shared aggregator with per-process throughput and captures the DNS names
-//! processes resolve, from three background threads:
+//! processes resolve, from two background threads, accounting and a network
+//! event thread that waits on the other sources in one poll:
 //!
 //! - accounting polls sock_diag once a second and diffs each TCP socket's
 //!   tcp_info byte counters, attributing the delta to the owning pid. between
@@ -83,9 +84,23 @@ impl Monitor {
         let datagram_listener = DatagramListener::open()
             .inspect_err(|error| tracing::warn!("event-backed UDP accounting unavailable: {error}"))
             .ok();
+        // the DNS sniffer needs a packet socket (CAP_NET_RAW); if it cannot open
+        // one the connection view still works on raw addresses, so this is a warn
+        let dns = DnsSniffer::open(dns_map.clone())
+            .inspect_err(|error| tracing::warn!("DNS name capture unavailable: {error}"))
+            .ok();
         let udp_events_active = Arc::new(AtomicBool::new(datagram_listener.is_some()));
         let flows_reported = owner_listener.is_some();
-        if close_listener.is_some() || owner_listener.is_some() || datagram_listener.is_some() {
+        let sources = EventSources {
+            owners: owner_listener,
+            closes: close_listener,
+            datagrams: datagram_listener,
+            dns,
+        };
+        if sources.dns.is_some() {
+            tracing::info!("DNS name capture running");
+        }
+        if sources.any() {
             let stop = stop.clone();
             let wake = wake.clone();
             let udp_events_active = udp_events_active.clone();
@@ -93,22 +108,14 @@ impl Monitor {
                 std::thread::Builder::new()
                     .name("iris-net-events".into())
                     .spawn(move || {
-                        network_event_loop(
-                            stop,
-                            wake,
-                            owner_listener,
-                            close_listener,
-                            datagram_listener,
-                            udp_events_active,
-                            tcp_tx,
-                        )
+                        network_event_loop(stop, wake, sources, udp_events_active, tcp_tx)
                     })?,
             );
         }
 
         let acct = {
             let stop = stop.clone();
-            let snapshots = dns_map.clone();
+            let snapshots = dns_map;
             let udp_events_active = udp_events_active.clone();
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -126,20 +133,6 @@ impl Monitor {
                 })?
         };
         threads.push(acct);
-
-        // the DNS sniffer needs a packet socket (CAP_NET_RAW); if it cannot open
-        // one the connection view still works on raw addresses, so this is a warn
-        match DnsSniffer::open() {
-            Ok(sniffer) => {
-                let stop = stop.clone();
-                let handle = std::thread::Builder::new()
-                    .name("iris-dns".into())
-                    .spawn(move || sniffer.run(stop, dns_map))?;
-                threads.push(handle);
-                tracing::info!("DNS name capture running");
-            }
-            Err(e) => tracing::warn!("DNS name capture unavailable: {e}"),
-        }
 
         tracing::info!("byte monitor running");
         Ok(Monitor {
@@ -484,12 +477,28 @@ enum NetworkEvent {
     Datagram(DatagramBytes),
 }
 
+/// what the network event thread waits on; whichever failed to open is None
+#[derive(Default)]
+struct EventSources {
+    owners: Option<OwnerListener>,
+    closes: Option<sockets::DestroyListener>,
+    datagrams: Option<DatagramListener>,
+    dns: Option<DnsSniffer>,
+}
+
+impl EventSources {
+    fn any(&self) -> bool {
+        self.owners.is_some()
+            || self.closes.is_some()
+            || self.datagrams.is_some()
+            || self.dns.is_some()
+    }
+}
+
 fn network_event_loop(
     stop: Arc<AtomicBool>,
     wake: Option<Arc<OwnedFd>>,
-    mut owners: Option<OwnerListener>,
-    mut closes: Option<sockets::DestroyListener>,
-    mut datagrams: Option<DatagramListener>,
+    sources: EventSources,
     udp_events_active: Arc<AtomicBool>,
     sender: std::sync::mpsc::Sender<NetworkEvent>,
 ) {
@@ -502,8 +511,14 @@ fn network_event_loop(
     // batch comes back empty the thread sleeps until the next one arrives, a
     // short connection changes state, a socket closes or the monitor stops
     let mut datagrams_flowing = false;
+    let EventSources {
+        mut owners,
+        mut closes,
+        mut datagrams,
+        mut dns,
+    } = sources;
     while !stop.load(Ordering::Relaxed) {
-        if owners.is_none() && closes.is_none() && datagrams.is_none() {
+        if owners.is_none() && closes.is_none() && datagrams.is_none() && dns.is_none() {
             break;
         }
         polls.clear();
@@ -531,6 +546,10 @@ fn network_event_loop(
             }
         }
         let datagram_polls = close_polls.end..polls.len();
+        if let Some(sniffer) = &dns {
+            polls.push(pollfd(sniffer.fd.as_raw_fd()));
+        }
+        let dns_polls = datagram_polls.end..polls.len();
         let timeout = if datagrams_flowing || wake.is_none() {
             100
         } else {
@@ -567,6 +586,14 @@ fn network_event_loop(
             tracing::warn!("event-backed UDP accounting stopped: its tracepoint failed");
             datagrams = None;
             udp_events_active.store(false, Ordering::Relaxed);
+        }
+        // a recv clears a pending socket error, so only a hangup ends the capture
+        let dns_events = polls[dns_polls].first().map_or(0, |poll| poll.revents);
+        if dns_events & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+            tracing::warn!("DNS name capture stopped: its socket hung up");
+            dns = None;
+        } else if let Some(sniffer) = dns.as_mut().filter(|_| dns_events != 0) {
+            sniffer.drain();
         }
 
         if let Some(listener) = owners.as_mut() {
@@ -762,66 +789,65 @@ fn account_udp(
 // ---- DNS response sniffer ----
 
 /// a packet socket that reads DNS responses and records answered addresses under
-/// the host that was queried
+/// the host that was queried. the network event thread polls it with its other
+/// listeners, so it needs no thread of its own
 struct DnsSniffer {
-    fd: std::os::fd::OwnedFd,
+    fd: OwnedFd,
+    map: DnsMap,
+    buf: Vec<u8>,
 }
 
 impl DnsSniffer {
-    fn open() -> std::io::Result<DnsSniffer> {
-        use std::os::fd::FromRawFd;
+    /// packets read per wake before the event loop's other listeners get a turn
+    const BATCH: usize = 64;
+
+    fn open(map: DnsMap) -> std::io::Result<DnsSniffer> {
         // SOCK_DGRAM strips the link header so the buffer starts at IPv4 or IPv6
         const ETH_P_ALL: u16 = 0x0003;
         let proto = i32::from(ETH_P_ALL.to_be());
         let fd = unsafe {
             libc::socket(
                 libc::AF_PACKET,
-                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
                 proto,
             )
         };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         // keep only dns responses in the kernel so recv wakes for those alone
         // instead of every packet on the host; best effort, the userspace parse
         // still guards the payload if the kernel ever refuses the program
         attach_dns_filter(&fd);
-        // wake out of recv once a second so the stop flag is honoured promptly
-        let tv = libc::timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
-        unsafe {
-            use std::os::fd::AsRawFd;
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &tv as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as u32,
-            );
-        }
-        Ok(DnsSniffer { fd })
+        Ok(DnsSniffer {
+            fd,
+            map,
+            buf: vec![0u8; 4096],
+        })
     }
 
-    fn run(self, stop: Arc<AtomicBool>, dns_map: DnsMap) {
-        use std::os::fd::AsRawFd;
-        let mut buf = vec![0u8; 4096];
-        while !stop.load(Ordering::Relaxed) {
+    /// read the responses waiting on the socket, up to [`Self::BATCH`]; poll
+    /// reports the socket again if more are left
+    fn drain(&mut self) {
+        for _ in 0..Self::BATCH {
+            // SAFETY: buf is a live, writable buffer of the length passed
             let n = unsafe {
                 libc::recv(
                     self.fd.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
+                    self.buf.as_mut_ptr().cast(),
+                    self.buf.len(),
                     0,
                 )
             };
-            if n <= 0 {
-                continue; // timeout or transient error; re-check the stop flag
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-            parse_dns_packet(&buf[..n as usize], &dns_map);
+            // empty, or a transient error the recv has now cleared
+            if n <= 0 {
+                return;
+            }
+            parse_dns_packet(&self.buf[..n as usize], &self.map);
         }
     }
 }
@@ -1032,7 +1058,11 @@ mod tests {
             let (stop, wake) = (stop.clone(), wake.clone());
             std::thread::spawn(move || {
                 let udp = Arc::new(AtomicBool::new(false));
-                network_event_loop(stop, Some(wake), None, Some(closes), None, udp, sender)
+                let sources = EventSources {
+                    closes: Some(closes),
+                    ..EventSources::default()
+                };
+                network_event_loop(stop, Some(wake), sources, udp, sender)
             })
         };
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1172,6 +1202,54 @@ mod tests {
         m.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         m.extend_from_slice(rdata);
         m
+    }
+
+    // needs CAP_NET_RAW for the packet socket and the right to bind port 53,
+    // so it passes trivially where either is refused (unprivileged CI). the
+    // loop has only the sniffer to wait on, so a response must wake it
+    #[test]
+    fn event_loop_records_a_dns_response_and_stops() {
+        let map = dns::new_map();
+        let Ok(sniffer) = DnsSniffer::open(map.clone()) else {
+            return;
+        };
+        let Ok(server) = std::net::UdpSocket::bind("127.0.0.1:53") else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(stop_eventfd().unwrap());
+        let (sender, _events) = std::sync::mpsc::channel();
+        let thread = {
+            let (stop, wake) = (stop.clone(), wake.clone());
+            std::thread::spawn(move || {
+                let udp = Arc::new(AtomicBool::new(false));
+                let sources = EventSources {
+                    dns: Some(sniffer),
+                    ..EventSources::default()
+                };
+                network_event_loop(stop, Some(wake), sources, udp, sender)
+            })
+        };
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let answer = IpAddr::from([192, 0, 2, 77]);
+        server
+            .send_to(
+                &a_response(1, &[192, 0, 2, 77]),
+                client.local_addr().unwrap(),
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dns::lookup(&map, &answer).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(dns::lookup(&map, &answer).as_deref(), Some("example.com"));
+
+        let started = std::time::Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        let one = 1u64;
+        unsafe { libc::write(wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

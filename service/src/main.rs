@@ -241,40 +241,10 @@ pub(crate) async fn run_engine(stop: impl std::future::Future<Output = ()>) -> a
     ended
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 pub(crate) async fn watch_rules(rules: Arc<Mutex<RuleStore>>) -> anyhow::Result<()> {
-    // enforcement is sampled every second on Linux; require a run of bad
-    // samples before concluding the verdict workers are really gone, so one
-    // slow poll or a worker mid-restart does not tear down the whole engine.
-    #[cfg(target_os = "linux")]
-    let mut unhealthy_streak = 0u32;
     loop {
-        #[cfg(windows)]
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        #[cfg(target_os = "linux")]
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        #[cfg(target_os = "linux")]
-        {
-            let healthy = rules
-                .lock()
-                .map(|rules| rules.enforcement_healthy())
-                // a poisoned guard means some rule call panicked; treat it like
-                // an unhealthy sample rather than killing monitoring outright
-                .unwrap_or(false);
-            if healthy {
-                unhealthy_streak = 0;
-            } else {
-                unhealthy_streak += 1;
-                tracing::warn!(
-                    streak = unhealthy_streak,
-                    "firewall enforcement is unhealthy"
-                );
-            }
-            const MAX_UNHEALTHY_SAMPLES: u32 = 15;
-            if unhealthy_streak >= MAX_UNHEALTHY_SAMPLES {
-                anyhow::bail!("firewall enforcement worker stopped");
-            }
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
@@ -288,24 +258,19 @@ pub(crate) async fn watch_rules(rules: Arc<Mutex<RuleStore>>) -> anyhow::Result<
         // change, so wait for it on a blocking thread too
         let rules = rules.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let mut rules = rules.lock().unwrap_or_else(|error| error.into_inner());
-            if let Err(error) = rules.observe_network(network) {
-                tracing::warn!("could not switch network profile: {error}");
-            }
-            rules.follow_route();
-            match rules.expire(now) {
-                Ok(0) => {}
-                Ok(count) => tracing::info!(count, "removed expired firewall rules"),
-                Err(error) => tracing::warn!("could not remove expired firewall rules: {error}"),
-            }
-            match rules.retry_deferred() {
-                Ok(0) => {}
-                Ok(count) => tracing::info!(count, "restored deferred firewall rules"),
-                Err(error) => tracing::warn!("could not retry deferred firewall rules: {error}"),
-            }
+            rules.lock().unwrap_or_else(|error| error.into_inner()).tend(network, now);
         })
         .await;
     }
+}
+
+/// the sample loop tends the rules and samples enforcement every second; this
+/// only ends the engine once it gives up on the verdict workers
+#[cfg(target_os = "linux")]
+pub(crate) async fn watch_rules(rules: Arc<Mutex<RuleStore>>) -> anyhow::Result<()> {
+    let lost = rules.lock().unwrap_or_else(|error| error.into_inner()).enforcement_lost();
+    lost.notified().await;
+    anyhow::bail!("firewall enforcement worker stopped")
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

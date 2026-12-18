@@ -78,6 +78,10 @@ pub struct RuleStore {
     unsettled: bool,
     caps: crate::caps::CapStore,
     quotas: crate::quota::QuotaBook,
+    /// woken once the verdict workers have stayed gone, so the engine exits
+    /// and its host restarts it
+    #[cfg(target_os = "linux")]
+    enforcement_lost: std::sync::Arc<tokio::sync::Notify>,
 }
 
 fn mode_path(rules: &Path) -> PathBuf {
@@ -255,6 +259,8 @@ impl RuleStore {
             unsettled: false,
             caps: open_caps(),
             quotas: open_quotas(),
+            #[cfg(target_os = "linux")]
+            enforcement_lost: Default::default(),
         };
         #[cfg(target_os = "linux")]
         if let Some(wfp) = store.wfp.as_ref() {
@@ -592,11 +598,36 @@ impl RuleStore {
         }
     }
 
+    /// the periodic upkeep: follow the network and the default route, drop
+    /// timed rules whose time is up and retry the deferred ones
+    #[cfg(has_platform)]
+    pub fn tend(&mut self, network: Option<NetworkIdentity>, now_ms: u64) {
+        if let Err(error) = self.observe_network(network) {
+            tracing::warn!("could not switch network profile: {error}");
+        }
+        self.follow_route();
+        match self.expire(now_ms) {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "removed expired firewall rules"),
+            Err(error) => tracing::warn!("could not remove expired firewall rules: {error}"),
+        }
+        match self.retry_deferred() {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "restored deferred firewall rules"),
+            Err(error) => tracing::warn!("could not retry deferred firewall rules: {error}"),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn enforcement_healthy(&self) -> bool {
         self.wfp
             .as_ref()
             .is_some_and(Wfp::is_healthy)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enforcement_lost(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.enforcement_lost.clone()
     }
 
     /// the stream of connections held or denied pending a user decision. on
@@ -974,17 +1005,17 @@ mod fake {
 }
 
 #[cfg(all(test, has_platform))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(crate) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("iris-rules-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn open(dir: &Path) -> RuleStore {
+    pub(crate) fn open(dir: &Path) -> RuleStore {
         RuleStore::open_at(dir.join("rules.json"), crate::caps::CapStore::empty, crate::quota::QuotaBook::default)
             .unwrap()
     }

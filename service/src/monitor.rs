@@ -212,6 +212,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_poisoned_rule_store_gives_up_on_enforcement_after_a_run_of_samples() {
+        let dir = crate::rules::tests::scratch("tend");
+        let rules = Mutex::new(crate::rules::tests::open(&dir));
+        let lost = rules.lock().unwrap().enforcement_lost();
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = rules.lock().unwrap();
+                    panic!("poison the rule store");
+                })
+                .join()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let woken = || {
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(20), lost.notified()).await.is_ok()
+            })
+        };
+        let mut streak = 0;
+        for _ in 1..MAX_UNHEALTHY_SAMPLES {
+            tend_rules(&rules, &mut streak, 0);
+        }
+        assert!(!woken());
+        tend_rules(&rules, &mut streak, 0);
+        assert!(woken());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn closed_flow_fallback_needs_an_online_app_without_a_socket() {
         let flow = |port, direction| crate::platform::RecentFlow {
             path: "/usr/bin/example".to_owned(),
@@ -656,6 +686,8 @@ fn sample_forever(
     let mut degraded_published = false;
 
     let mut mode = rules.lock().unwrap_or_else(|e| e.into_inner()).mode();
+    #[cfg(target_os = "linux")]
+    let mut unhealthy_streak = 0;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let now = now_ms();
@@ -743,6 +775,8 @@ fn sample_forever(
             enriched_seen.clear();
         }
 
+        #[cfg(target_os = "linux")]
+        tend_rules(&rules, &mut unhealthy_streak, now);
         if let Some(current) = follow_caps(&engine, &rules, &store, &tick.apps, now) {
             mode = current;
         }
@@ -849,6 +883,39 @@ fn settle_stale_prompts(store: &Store, now: u64) {
             }
         }
     }
+}
+
+/// enforcement is sampled once a tick; a run of bad samples, not one slow
+/// poll or a worker mid-restart, means the verdict workers are really gone
+#[cfg(target_os = "linux")]
+const MAX_UNHEALTHY_SAMPLES: u32 = 15;
+
+/// the rule upkeep the sample loop runs every tick on Linux, where reading the
+/// network is two procfs reads and the upkeep rarely does more than look
+#[cfg(target_os = "linux")]
+fn tend_rules(rules: &Mutex<RuleStore>, unhealthy_streak: &mut u32, now: u64) {
+    let network = crate::platform::current_network();
+    // a held rule store means a change is under way; the next tick catches up
+    let (mut rules, healthy) = match rules.try_lock() {
+        Ok(rules) => {
+            let healthy = rules.enforcement_healthy();
+            (rules, healthy)
+        }
+        // some rule call panicked; count it as an unhealthy sample rather than
+        // killing monitoring outright
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => (poisoned.into_inner(), false),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if healthy {
+        *unhealthy_streak = 0;
+    } else {
+        *unhealthy_streak += 1;
+        tracing::warn!(streak = *unhealthy_streak, "firewall enforcement is unhealthy");
+        if *unhealthy_streak >= MAX_UNHEALTHY_SAMPLES {
+            rules.enforcement_lost().notify_one();
+        }
+    }
+    rules.tend(network, now);
 }
 
 fn follow_caps(engine: &Engine, rules: &Mutex<RuleStore>, store: &Mutex<Store>, apps: &[AppSample], now: u64) -> Option<FirewallMode> {

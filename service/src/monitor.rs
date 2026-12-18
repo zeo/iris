@@ -14,7 +14,7 @@ use iris_store::Store;
 use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -112,32 +112,21 @@ pub(crate) fn publish_pending(
     }
 }
 
-/// run the thread `make` builds under `name`, building and starting a fresh one
-/// a second after each panic, until a run returns normally. the supervisor has
-/// its own thread so the caller never waits on the work
-fn respawn<M, F>(name: &str, mut make: M) -> io::Result<()>
+/// call `run` on a new thread named `name`, calling it again a second after
+/// each panic, until a run returns normally. the panic is caught on the same
+/// thread, so each worker costs one thread rather than a worker and a
+/// supervisor parked in join
+fn respawn<F>(name: &str, mut run: F) -> io::Result<()>
 where
-    M: FnMut() -> F + Send + 'static,
-    F: FnOnce() + Send + 'static,
+    F: FnMut() + Send + 'static,
 {
     let name = name.to_string();
     std::thread::Builder::new()
-        .name(format!("{name}-supervisor"))
-        .spawn(move || loop {
-            let outcome = std::thread::Builder::new()
-                .name(name.clone())
-                .spawn(make())
-                .and_then(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| io::Error::other("thread panicked"))
-                });
-            match outcome {
-                Ok(()) => break,
-                Err(error) => {
-                    tracing::error!("{name} ended ({error}); restarting in 1s");
-                    std::thread::sleep(Duration::from_secs(1));
-                }
+        .name(name.clone())
+        .spawn(move || {
+            while std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut run)).is_err() {
+                tracing::error!("{name} panicked; restarting in 1s");
+                std::thread::sleep(Duration::from_secs(1));
             }
         })
         .map(drop)
@@ -149,22 +138,14 @@ fn start_pending_publisher(
     store: Arc<Mutex<Store>>,
     engine: Engine,
 ) -> io::Result<()> {
-    // shared so a respawned publisher keeps draining the same channel
-    let pending = Arc::new(Mutex::new(pending));
     respawn("iris-pending-publisher", move || {
-        let pending = pending.clone();
-        let store = store.clone();
-        let engine = engine.clone();
-        move || {
-            let pending = pending.lock().unwrap_or_else(|error| error.into_inner());
-            let mut last_notified = HashMap::new();
-            // drain whatever queued behind the first so a retry storm costs one
-            // store lock per batch, not one per denied packet
-            while let Ok(first) = pending.recv() {
-                let batch: Vec<_> = std::iter::once(first).chain(pending.try_iter()).collect();
-                tracing::debug!(count = batch.len(), "received pending connections");
-                publish_pending(batch, &store, &engine, &mut last_notified);
-            }
+        let mut last_notified = HashMap::new();
+        // drain whatever queued behind the first so a retry storm costs one
+        // store lock per batch, not one per denied packet
+        while let Ok(first) = pending.recv() {
+            let batch: Vec<_> = std::iter::once(first).chain(pending.try_iter()).collect();
+            tracing::debug!(count = batch.len(), "received pending connections");
+            publish_pending(batch, &store, &engine, &mut last_notified);
         }
     })
 }
@@ -201,30 +182,24 @@ const BLOCKED_FLUSH: Duration = Duration::from_secs(1);
 
 #[cfg(windows)]
 fn start_blocked_logger(
-    blocked: Receiver<crate::platform::PendingConnection>,
+    blocked: std::sync::mpsc::Receiver<crate::platform::PendingConnection>,
     store: Arc<Mutex<Store>>,
 ) -> io::Result<()> {
-    let blocked = Arc::new(Mutex::new(blocked));
     respawn("iris-blocked-logger", move || {
-        let blocked = blocked.clone();
-        let store = store.clone();
-        move || {
-            let blocked = blocked.lock().unwrap_or_else(|error| error.into_inner());
-            while let Ok(first) = blocked.recv() {
-                let mut rows = HashMap::new();
-                fold_blocked(&mut rows, first, now_ms());
-                let flush_at = Instant::now() + BLOCKED_FLUSH;
-                while let Ok(drop) =
-                    blocked.recv_timeout(flush_at.saturating_duration_since(Instant::now()))
-                {
-                    fold_blocked(&mut rows, drop, now_ms());
-                }
-                let rows: Vec<_> = rows.into_values().collect();
-                store
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .record_blocked(&rows);
+        while let Ok(first) = blocked.recv() {
+            let mut rows = HashMap::new();
+            fold_blocked(&mut rows, first, now_ms());
+            let flush_at = Instant::now() + BLOCKED_FLUSH;
+            while let Ok(drop) =
+                blocked.recv_timeout(flush_at.saturating_duration_since(Instant::now()))
+            {
+                fold_blocked(&mut rows, drop, now_ms());
             }
+            let rows: Vec<_> = rows.into_values().collect();
+            store
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .record_blocked(&rows);
         }
     })
 }
@@ -477,12 +452,8 @@ mod tests {
         let started = std::time::Instant::now();
         respawn("iris-respawn-test", move || {
             attempt += 1;
-            let runs = runs.clone();
-            let this = attempt;
-            move || {
-                runs.send(this).unwrap();
-                assert!(this > 1, "first run panics");
-            }
+            runs.send(attempt).unwrap();
+            assert!(attempt > 1, "first run panics");
         })
         .unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
@@ -558,19 +529,20 @@ pub fn spawn(
     // and the SCM only restarts the engine when the service reports failure, so
     // the sampling thread is respawned instead of dying with the panic
     let started = respawn("iris-sample-loop", move || {
-        let engine = engine.clone();
-        let rules = rules.clone();
-        let store = store.clone();
-        let enrich = enrich.clone();
-        let agg = agg.clone();
-        #[cfg(has_platform)]
-        let dns = dns.clone();
         #[cfg(has_platform)]
         let byte_monitor = first_monitor.take().unwrap_or_else(|| {
             tracing::warn!("respawned sample loop will retry byte capture");
             None
         });
-        move || sample_forever(engine, rules, store, enrich, agg, dns, byte_monitor)
+        sample_forever(
+            engine.clone(),
+            rules.clone(),
+            store.clone(),
+            enrich.clone(),
+            agg.clone(),
+            dns.clone(),
+            byte_monitor,
+        )
     });
     if let Err(error) = started {
         tracing::error!("cannot start the sample loop: {error}");
@@ -589,17 +561,9 @@ fn start_enrich_worker(
     engine: Engine,
 ) -> io::Result<SyncSender<Vec<EnrichTarget>>> {
     let (queue, targets) = std::sync::mpsc::sync_channel(64);
-    let targets: Arc<Mutex<Receiver<Vec<EnrichTarget>>>> = Arc::new(Mutex::new(targets));
     respawn("iris-enrich", move || {
-        let targets = targets.clone();
-        let enrich = enrich.clone();
-        let store = store.clone();
-        let engine = engine.clone();
-        move || {
-            let targets = targets.lock().unwrap_or_else(|error| error.into_inner());
-            for target in targets.iter().flatten() {
-                enrich_one(&enrich, &store, &engine, target);
-            }
+        for target in targets.iter().flatten() {
+            enrich_one(&enrich, &store, &engine, target);
         }
     })?;
     Ok(queue)

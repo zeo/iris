@@ -164,7 +164,9 @@ impl DatagramListener {
         self.exec_paths
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(30));
 
-        let mut totals: HashMap<u32, (String, u64, u64)> = HashMap::new();
+        // a batch holds a sample per datagram, so each sender's path is
+        // looked up once for the batch instead of once per datagram
+        let mut totals: HashMap<u32, (u64, u64)> = HashMap::new();
         let mut samples = 0;
         for source in &mut self.rings {
             samples += source.ring.drain(|sample| {
@@ -174,32 +176,24 @@ impl DatagramListener {
                 let Some(count) = source.fields.bytes(raw) else {
                     return;
                 };
-                let Some(path) = proc::image_path_of(pid).or_else(|| {
-                    self.exec_paths
-                        .get(&pid)
-                        .filter(|(_, seen)| seen.elapsed() < Duration::from_secs(30))
-                        .map(|(path, _)| path.to_owned())
-                }) else {
-                    return;
-                };
-                let total = totals.entry(pid).or_insert((path, 0, 0));
+                let total = totals.entry(pid).or_default();
                 if source.sent {
-                    total.1 = total.1.saturating_add(count);
+                    total.0 = total.0.saturating_add(count);
                 } else {
-                    total.2 = total.2.saturating_add(count);
+                    total.1 = total.1.saturating_add(count);
                 }
             });
         }
-        bytes.extend(
-            totals
-                .into_iter()
-                .map(|(pid, (path, sent, recv))| DatagramBytes {
-                    pid,
-                    path,
-                    sent,
-                    recv,
-                }),
-        );
+        bytes.extend(totals.into_iter().filter_map(|(pid, (sent, recv))| {
+            let path = proc::image_path_of(pid)
+                .or_else(|| self.exec_paths.get(&pid).map(|(path, _)| path.to_owned()))?;
+            Some(DatagramBytes {
+                pid,
+                path,
+                sent,
+                recv,
+            })
+        }));
         samples > 0
     }
 }

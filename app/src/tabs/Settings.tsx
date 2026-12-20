@@ -2,7 +2,7 @@ import { createEffect, createSignal, For, onMount, Show } from "solid-js";
 import { invoke } from "../lib/host";
 import { Icon } from "../components/Icon";
 import { engine } from "../lib/engine";
-import { checkNow } from "../lib/updater";
+import { checkForUpdate, installUpdate, openUpdateReleases } from "../lib/updater";
 import { profileState, refreshProfiles, saveProfiles, withNetwork, type Profile } from "../lib/profiles";
 import type { FirewallMode } from "../lib/rules";
 import { GB, quota, setQuota } from "../lib/quota";
@@ -44,6 +44,10 @@ const UNIT_OPTS: { id: RateUnits; label: string }[] = [
   { id: "bits", label: "bits/s" },
 ];
 
+type UpdateState =
+  | { status: "idle" | "checking" | "current" | "check-error" | "releases-error" }
+  | { status: "available" | "installing" | "install-error"; version: string };
+
 export function Settings() {
   const [atLogin, setAtLogin] = createSignal(false);
   const [planErr, setPlanErr] = createSignal("");
@@ -59,7 +63,7 @@ export function Settings() {
     }
   };
   const [busy, setBusy] = createSignal("");
-  const [update, setUpdate] = createSignal("");
+  const [update, setUpdate] = createSignal<UpdateState>({ status: "idle" });
   const [svcMsg, setSvcMsg] = createSignal("");
   const [granted, setGranted] = createSignal(false);
   const [grantMsg, setGrantMsg] = createSignal("");
@@ -183,9 +187,55 @@ export function Settings() {
     setBusy("");
   };
 
+  const checkingOrInstalling = () => update().status === "checking" || update().status === "installing";
+  const availableVersion = () => {
+    const state = update();
+    return "version" in state ? state.version : undefined;
+  };
+  const updateMessage = () => {
+    const state = update();
+    switch (state.status) {
+      case "idle": return "";
+      case "checking": return "Checking for updates…";
+      case "current": return "You are on the latest version.";
+      case "available": return `Version ${state.version} is available.`;
+      case "installing": return `Starting the update to ${state.version}…`;
+      case "check-error": return "Could not check for updates.";
+      case "install-error": return `Could not start the update to ${state.version}. You can try again.`;
+      case "releases-error": return "Could not open the releases page.";
+    }
+  };
+
   const check = async () => {
-    setUpdate("Checking…");
-    setUpdate(await checkNow());
+    if (checkingOrInstalling()) return;
+    setUpdate({ status: "checking" });
+    try {
+      const next = await checkForUpdate();
+      setUpdate(next ? { status: "available", version: next.version } : { status: "current" });
+    } catch {
+      setUpdate({ status: "check-error" });
+    }
+  };
+
+  const install = async () => {
+    const version = availableVersion();
+    if (!version || checkingOrInstalling()) return;
+    setUpdate({ status: "installing", version });
+    try {
+      await installUpdate();
+      // The native updater exits Iris after handing off to the installer.
+    } catch {
+      setUpdate({ status: "install-error", version });
+    }
+  };
+
+  const viewReleases = async () => {
+    const previous = update();
+    try {
+      await openUpdateReleases();
+    } catch {
+      if (update() === previous) setUpdate({ status: "releases-error" });
+    }
   };
 
   return (
@@ -512,15 +562,21 @@ export function Settings() {
               Version {__APP_VERSION__}. Country data by DB-IP (CC-BY-4.0).
             </span>
           </div>
-          <button class="btn" onClick={check}>
+          <button class="btn" type="button" disabled={checkingOrInstalling()} onClick={check}>
             <Icon name="download" /> Check for updates
           </button>
         </div>
-        <Show when={update()}>
-          <div class="set-actions">
-            <span class="set-msg">{update()}</span>
-          </div>
-        </Show>
+        <div classList={{ "set-actions": update().status !== "idle" }}>
+          <span class="set-msg" role="status">{updateMessage()}</span>
+          <Show when={availableVersion()}>
+            <button class="btn" type="button" disabled={checkingOrInstalling()} onClick={install}>
+              Install and restart
+            </button>
+          </Show>
+          <Show when={update().status === "check-error" || update().status === "releases-error"}>
+            <button class="btn" type="button" onClick={viewReleases}>View releases</button>
+          </Show>
+        </div>
       </div>
     </section>
   );

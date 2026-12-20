@@ -9,8 +9,10 @@ import { fileName } from "../lib/path";
 
 const RANGES = ["5m", "1h", "24h", "7d"] as const;
 type GraphRange = (typeof RANGES)[number];
+type HistoryRange = Exclude<GraphRange, "5m">;
 type Consumer = { app: string; name: string; dn: number; up: number; total: number };
 const NO_CONSUMERS = [] as const;
+const NO_SAMPLES: Sample[] = [];
 
 // One pair of byte totals per occupied time bucket, oldest first.
 type GraphBucket = [sent: number, recv: number];
@@ -18,7 +20,7 @@ type GraphBucket = [sent: number, recv: number];
 // history windows past the live 5m ring come from the usage rollups: pick the
 // bucket granularity, then turn each bucket's byte total back into an average
 // rate (bytes/sec) so the same graph renders history and live data the same way
-const HISTORY: Record<string, { granularity: string; ms: number; widthSec: number }> = {
+const HISTORY: Record<HistoryRange, { granularity: string; ms: number; widthSec: number }> = {
   "1h": { granularity: "minute", ms: 3_600_000, widthSec: 60 },
   "24h": { granularity: "hour", ms: 86_400_000, widthSec: 3_600 },
   "7d": { granularity: "day", ms: 7 * 86_400_000, widthSec: 86_400 },
@@ -31,10 +33,12 @@ export function Graph() {
   const [range, setRange] = createSignal<GraphRange>("5m");
 
   const [history] = createResource(
-    () => ({ range: range(), online: engine.online() }),
-    async ({ range: r }): Promise<{ range: GraphRange; samples: Sample[] }> => {
+    () => {
+      const selected = range();
+      if (selected !== "5m") return { range: selected, online: engine.online() };
+    },
+    async ({ range: r }): Promise<{ range: HistoryRange; samples: Sample[] | null }> => {
       const cfg = HISTORY[r];
-      if (!cfg) return { range: r, samples: [] }; // 5m uses the live ring, not history
       const now = Date.now();
       try {
         const buckets = await invoke<GraphBucket[]>("get_graph_usage", {
@@ -48,18 +52,26 @@ export function Graph() {
         }));
         return { range: r, samples };
       } catch {
-        return { range: r, samples: [] };
+        return { range: r, samples: null };
       }
     },
   );
 
-  // A refresh retains the last result. Keep it on reconnect, but don't
-  // show it or its peak under another window while that one is loading.
-  const series = (): Sample[] => {
+  // Solid keeps the last result while refreshing. Neither a changed range
+  // nor a reconnect should show old samples or their peak as current.
+  const selectedHistory = createMemo(() => {
     const selected = range();
-    if (selected === "5m") return engine.ring();
+    if (selected === "5m" || history.loading) return;
     const result = history();
-    return result?.range === selected ? result.samples : [];
+    if (result?.range === selected) return result;
+  });
+  const series = (): Sample[] => range() === "5m" ? engine.ring() : selectedHistory()?.samples ?? NO_SAMPLES;
+  const historyStatus = () => {
+    if (range() === "5m") return "";
+    const result = selectedHistory();
+    if (!result) return "Loading bandwidth history…";
+    if (result.samples === null) return "Bandwidth history is unavailable.";
+    return result.samples.length ? "" : "No bandwidth history for this range.";
   };
   // Keep the chart subscribed to every frame for DPR changes, but
   // don't rescan an identical ring or rank an unchanged compact list.
@@ -135,7 +147,10 @@ export function Graph() {
         </div>
       </div>
 
-      <BandwidthGraph height={300} data={series} fractionAt={range() === "5m" ? engine.liveFraction : undefined} />
+      <div class="graph-scope">
+        <BandwidthGraph height={300} data={series} fractionAt={range() === "5m" ? engine.liveFraction : undefined} />
+        <div class="graph-history-status" role="status">{historyStatus()}</div>
+      </div>
 
       <div class="scope-foot">
         <span class="label">window</span>

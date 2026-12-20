@@ -146,6 +146,50 @@ it("uses compact history totals and scales each direction by the bucket width", 
   }
 });
 
+it("distinguishes loading, empty and unavailable history without labeling the live chart", async () => {
+  const empty = Promise.withResolvers<[number, number][]>();
+  const unavailable = Promise.withResolvers<[number, number][]>();
+  mock.history.mockReset()
+    .mockReturnValueOnce(empty.promise)
+    .mockReturnValueOnce(unavailable.promise)
+    .mockResolvedValueOnce([[0, 0], [0, 0]]);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Graph, host);
+  const status = () => host.querySelector('[role="status"]')?.textContent;
+  const buttons = host.querySelectorAll<HTMLButtonElement>(".seg button");
+  try {
+    const live = series();
+    expect(status() ?? "").toBe("");
+    expect(mock.history).not.toHaveBeenCalled();
+
+    buttons[1].click();
+    expect(status()).toBe("Loading bandwidth history…");
+    empty.resolve([]);
+    await vi.waitFor(() => expect(status()).toBe("No bandwidth history for this range."));
+
+    buttons[2].click();
+    expect(status()).toBe("Loading bandwidth history…");
+    unavailable.reject(new Error("offline"));
+    await vi.waitFor(() => expect(status()).toBe("Bandwidth history is unavailable."));
+
+    // Recorded zero traffic is still a valid, plottable history series.
+    buttons[3].click();
+    await vi.waitFor(() => expect(series()).toEqual([{ sent: 0, recv: 0 }, { sent: 0, recv: 0 }]));
+    expect(status()).toBe("");
+    buttons[0].click();
+    expect(series()).toBe(live);
+    expect(status()).toBe("");
+    expect(mock.history).toHaveBeenCalledTimes(3);
+  } finally {
+    empty.resolve([]);
+    unavailable.resolve([]);
+    dispose();
+    host.remove();
+    mock.history.mockReset();
+  }
+});
+
 it("never displays a previous history window or peak under a newly selected range", async () => {
   const day = Promise.withResolvers<[number, number][]>();
   const back = Promise.withResolvers<[number, number][]>();
@@ -169,8 +213,7 @@ it("never displays a previous history window or peak under a newly selected rang
     const live = series();
     buttons[1].click();
     await settle();
-    const hour = series();
-    expect(hour).toEqual([{ sent: 100, recv: 0 }, { sent: 0, recv: 1 }]);
+    expect(series()).toEqual([{ sent: 100, recv: 0 }, { sent: 0, recv: 1 }]);
     expect(peak()).toBe("100 B/s");
 
     buttons[2].click();
@@ -178,8 +221,9 @@ it("never displays a previous history window or peak under a newly selected rang
     expect(series()).toEqual([]);
     expect(peak()).toBe("–");
     buttons[1].click();
-    expect(series()).toBe(hour);
-    expect(peak()).toBe("100 B/s");
+    expect(series()).toEqual([]);
+    expect(peak()).toBe("–");
+    expect(host.querySelector('[role="status"]')?.textContent).toBe("Loading bandwidth history…");
 
     buttons[3].click();
     back.resolve([[60, 120]]);
@@ -198,6 +242,7 @@ it("never displays a previous history window or peak under a newly selected rang
     late.reject(new Error("late offline result"));
     await settle();
     expect(series()).toBe(live);
+    expect(host.querySelector('[role="status"]')?.textContent).toBe("");
     expect(mock.history).toHaveBeenCalledTimes(5);
   } finally {
     day.resolve([]);
@@ -210,7 +255,7 @@ it("never displays a previous history window or peak under a newly selected rang
   }
 });
 
-it("keeps the selected window on reconnect until its latest refresh settles", async () => {
+it("hides stale samples on reconnect and uses only the latest history refresh", async () => {
   const [online, setOnline] = createSignal(false);
   vi.spyOn(engine, "online").mockImplementation(online);
   const old = Promise.withResolvers<[number, number][]>();
@@ -227,10 +272,9 @@ it("keeps the selected window on reconnect until its latest refresh settles", as
   try {
     host.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
     await vi.waitFor(() => expect(peak()).toBe("100 B/s"));
-    const first = series();
     setOnline(true);
-    expect(series()).toBe(first);
-    expect(peak()).toBe("100 B/s");
+    expect(series()).toEqual([]);
+    expect(peak()).toBe("–");
     setOnline(false);
     current.resolve([[120, 0]]);
     await vi.waitFor(() => expect(peak()).toBe("2 B/s"));
@@ -238,9 +282,9 @@ it("keeps the selected window on reconnect until its latest refresh settles", as
     for (let i = 0; i < 6; i++) await Promise.resolve();
     expect(peak()).toBe("2 B/s");
     setOnline(true);
-    expect(peak()).toBe("2 B/s");
-    await vi.waitFor(() => expect(series()).toEqual([]));
     expect(peak()).toBe("–");
+    await vi.waitFor(() => expect(host.querySelector('[role="status"]')?.textContent).toBe("Bandwidth history is unavailable."));
+    expect(series()).toEqual([]);
     expect(mock.history).toHaveBeenCalledTimes(4);
   } finally {
     old.resolve([]);

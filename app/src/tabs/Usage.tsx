@@ -33,6 +33,10 @@ interface AdapterUsageRow {
   kind: AdapterKind;
   bytes: { sent: number; recv: number };
 }
+type CsvExport =
+  | { status: "saving" }
+  | { status: "save-error"; message: string }
+  | { status: "saved"; path: string; revealFailed?: boolean };
 
 // history names a host by the address itself when no lookup named it
 const isAddress = (host: string) => host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
@@ -84,7 +88,7 @@ export function Usage() {
   );
 
   const [opened, setOpened] = createSignal<string>();
-  const [hosts] = createResource(
+  const [hosts, { refetch: refetchHosts }] = createResource(
     () => {
       const path = opened();
       // Totals refresh on period changes and reconnects. Remember the open
@@ -92,11 +96,11 @@ export function Usage() {
       if (!path || totals.loading || !totals()?.some((row) => row.app === path)) return;
       return { path, span: span() };
     },
-    async ({ path, span: s }): Promise<HostSummary> => {
+    async ({ path, span: s }): Promise<HostSummary | null> => {
       try {
         return await invoke<HostSummary>("get_host_summary", { path, fromMs: since(s), toMs: Date.now() });
       } catch {
-        return NO_HOSTS;
+        return null;
       }
     },
   );
@@ -149,29 +153,52 @@ export function Usage() {
   const list = () => (totals.loading ? [] : totals() ?? []);
   const adapterRows = () =>
     byAdapter.loading ? [] : (byAdapter() ?? []).filter((a) => a.bytes.sent + a.bytes.recv > 0);
-  const hostSummary = () => (hosts.loading ? NO_HOSTS : hosts() ?? NO_HOSTS);
+  const hostData = () => (hosts.loading ? undefined : hosts());
+  const hostLoadError = () => hostData() === null;
+  const hostSummary = () => hostData() ?? NO_HOSTS;
   const totalDown = () => list().reduce((n, a) => n + a.recv, 0);
   const totalUp = () => list().reduce((n, a) => n + a.sent, 0);
   const peak = createMemo(() => list().reduce((m, a) => Math.max(m, a.sent + a.recv), 1));
 
-  const [exportErr, setExportErr] = createSignal("");
+  const [exportResult, setExportResult] = createSignal<CsvExport>();
+  const saving = () => exportResult()?.status === "saving";
+  const savedCsv = () => {
+    const result = exportResult();
+    if (result?.status === "saved") return result;
+  };
+  const exportErr = () => {
+    const result = exportResult();
+    if (result?.status === "save-error") return result.message;
+  };
   const exportCsv = async () => {
-    setExportErr("");
+    const rows = list();
+    if (saving() || rows.length === 0) return;
+    setExportResult({ status: "saving" });
     const header = ["app", "path", "sent_bytes", "recv_bytes", "total_bytes"];
     const lines = [header.join(",")];
-    for (const a of list()) {
+    for (const a of rows) {
       lines.push(
         [fileName(a.app), a.app, a.sent, a.recv, a.sent + a.recv].map(csvCell).join(","),
       );
     }
+    let path: string;
     try {
-      const path = await invoke<string>("save_download", {
+      path = await invoke<string>("save_download", {
         name: `iris-usage-${span()}.csv`,
         contents: lines.join("\n"),
       });
-      await revealItemInDir(path);
     } catch (e) {
-      setExportErr(String(e));
+      setExportResult({ status: "save-error", message: String(e) });
+      return;
+    }
+
+    const saved = { status: "saved", path } as const;
+    setExportResult(saved);
+    try {
+      await revealItemInDir(path);
+    } catch {
+      // The folder opener can finish after a later export has already begun.
+      if (exportResult() === saved) setExportResult({ ...saved, revealFailed: true });
     }
   };
 
@@ -196,13 +223,22 @@ export function Usage() {
               )}
             </For>
           </div>
-          <button class="btn" onClick={exportCsv} disabled={list().length === 0} title="Export this period to CSV in Downloads">
-            <Icon name="download" /> Export
+          <button class="btn" onClick={exportCsv} disabled={saving() || list().length === 0} title="Export this period to CSV in Downloads">
+            <Icon name="download" /> {saving() ? "Saving…" : "Export"}
           </button>
         </div>
       </div>
-      <Show when={exportErr()}>
-        <div class="tool-err">{exportErr()}</div>
+      <div classList={{ "tool-note": !!savedCsv() }} role="status">
+        <Show when={savedCsv()}>
+          {(saved) => (<>
+            CSV saved to:
+            <code class="usage-export-path">{saved().path}</code>
+            <Show when={saved().revealFailed}>Could not open its folder.</Show>
+          </>)}
+        </Show>
+      </div>
+      <Show when={exportErr() !== undefined}>
+        <div class="tool-err" role="alert">Could not save CSV: {exportErr()}</div>
       </Show>
       <Show when={blockErr()}>
         <div class="tool-err" role="alert">{blockErr()}</div>
@@ -290,7 +326,20 @@ export function Usage() {
                 <div class="usage-hosts">
                   <Show
                     when={hostSummary().rows.length > 0}
-                    fallback={<span class="usage-hosts-empty">{hosts.loading ? "loading hosts…" : "no per-host history for this period yet"}</span>}
+                    fallback={
+                      <div class="usage-hosts-status">
+                        <span class="usage-hosts-empty" classList={{ "usage-hosts-error": hostLoadError() }} role="status">
+                          {hosts.loading ? "loading hosts…" : hostLoadError()
+                            ? "Could not load host history."
+                            : "no per-host history for this period yet"}
+                        </span>
+                        <Show when={hostLoadError()}>
+                          <button class="btn" type="button" onClick={() => {
+                            if (hostLoadError()) void refetchHosts();
+                          }}>Try again</button>
+                        </Show>
+                      </div>
+                    }
                   >
                     <For each={hostSummary().rows}>
                       {(h) => (

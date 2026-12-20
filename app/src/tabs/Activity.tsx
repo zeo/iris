@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import { Key } from "@solid-primitives/keyed";
 import { mountedList } from "../lib/mountedList";
 import { Icon } from "../components/Icon";
@@ -42,6 +42,7 @@ type Filter = "all" | "online" | "offline";
 // stops connecting lingers (dimmed red) before drop.
 export function Activity() {
   const [q, setQ] = createSignal("");
+  let filterInput: HTMLInputElement | undefined;
   // default to a stable order (by name) so rows do not jump every tick; the
   // user can sort by rate when they want the busiest at the top
   const [sort, setSort] = persisted<Sort>("activity.sort", "name");
@@ -87,6 +88,14 @@ export function Activity() {
   // Quiet ticks share the same compact list. Don't re-filter, sort or
   // count it unless a row, query or display option actually changes.
   const apps = mountedList(engine.apps);
+  const filtersHideApps = () => engine.online() && apps().length > 0 && (q().trim() !== "" || filter() !== "all");
+  const clearFilters = () => {
+    batch(() => {
+      setQ("");
+      setFilter("all");
+    });
+    filterInput?.focus();
+  };
 
   // Keep only indices into the unfiltered stream, not labels or samples.
   // If rates shuffled the input, use last tick's permutation as a sort
@@ -183,7 +192,7 @@ export function Activity() {
         <div class="actions">
           <label class="field">
             <Icon name="search" />
-            <input aria-label="Filter apps" placeholder="filter apps…" value={q()} onInput={(e) => setQ(e.currentTarget.value)} />
+            <input ref={filterInput} aria-label="Filter apps" placeholder="filter apps…" value={q()} onInput={(e) => setQ(e.currentTarget.value)} />
           </label>
           <div class="seg" role="group" aria-label="status">
             <For each={["all", "online", "offline"] as Filter[]}>
@@ -211,11 +220,17 @@ export function Activity() {
         fallback={
           <div class="empty">
             <Icon name="activity" class="glyph" size={44} />
-            <h3>{engine.online() ? "No traffic yet" : "Waiting for the engine"}</h3>
-            <p>
-              Every app, its processes, and the endpoints they are talking to stream in here in real
-              time.
-            </p>
+            <Show when={filtersHideApps()} fallback={<>
+              <h3>{engine.online() ? "No traffic yet" : "Waiting for the engine"}</h3>
+              <p>
+                Every app, its processes, and the endpoints they are talking to stream in here in real
+                time.
+              </p>
+            </>}>
+              <h3>No apps match these filters</h3>
+              <p>Try a different search or clear the filters to see all apps.</p>
+              <button class="btn" type="button" onClick={clearFilters}>Clear filters</button>
+            </Show>
           </div>
         }
       >
@@ -248,7 +263,13 @@ export function Activity() {
                       <tr class="app-row" classList={{ off: !online() }} onClick={() => toggleApp(appPath)}>
                         <td>
                           <div class="app-cell">
-                            <button class="chev" classList={{ open: expanded() }} aria-label="expand">
+                            <button
+                              class="chev"
+                              type="button"
+                              classList={{ open: expanded() }}
+                              aria-label={`${appName()} processes`}
+                              aria-expanded={expanded()}
+                            >
                               <Icon name="chevron" size={12} />
                             </button>
                             <AppIcon path={appPath} />
@@ -284,19 +305,28 @@ export function Activity() {
                             const pid = untrack(() => proc().pid);
                             const procOnline = createMemo(() => proc().online);
                             const procOpen = createMemo(() => openProcs().has(pid));
+                            const serviceName = createMemo(() => proc().service);
+                            const procName = () => serviceName() ?? `Process ${pid}`;
                             return (
                               <>
                                 <tr class="proc-row" classList={{ off: !procOnline() }} onClick={() => toggleProc(pid)}>
                                   <td>
                                     <div class="proc-cell">
-                                      <button class="chev" classList={{ open: procOpen() }} disabled={proc().conns.length === 0} aria-label="expand">
+                                      <button
+                                        class="chev"
+                                        type="button"
+                                        classList={{ open: procOpen() }}
+                                        disabled={proc().conns.length === 0}
+                                        aria-label={`${procName()}${serviceName() ? ` (PID ${pid})` : ""} connections`}
+                                        aria-expanded={procOpen()}
+                                      >
                                         <Icon name="chevron" size={12} />
                                       </button>
                                       <Icon name="cpu" class="proc-ico" size={13} />
                                       <span class="name" classList={{ offline: !procOnline() }}>
-                                        {proc().service ?? `Process ${pid}`}
+                                        {procName()}
                                       </span>
-                                      <Show when={proc().service}>
+                                      <Show when={serviceName()}>
                                         <span class="pid">#{pid}</span>
                                       </Show>
                                     </div>

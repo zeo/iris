@@ -1041,6 +1041,21 @@ html {
   box-shadow: inset 0 0 40px rgba(0, 0, 0, 0.45);
   border-radius: inherit;
 }
+.graph-scope {
+  position: relative;
+}
+.graph-history-status:not(:empty) {
+  position: absolute;
+  inset: 1px;
+  display: grid;
+  place-items: center;
+  padding: var(--s4);
+  border-radius: var(--r-lg);
+  background: var(--recess);
+  color: var(--muted);
+  font-size: var(--fz-ui);
+  text-align: center;
+}
 
 .legend {
   display: inline-flex;
@@ -1479,6 +1494,10 @@ html {
   margin-top: var(--s2);
   font-size: var(--fz-sm);
   color: var(--muted);
+}
+.usage-export-path {
+  display: block;
+  overflow-wrap: anywhere;
 }
 
 /* plugins */
@@ -2890,6 +2909,15 @@ button.row.usage[aria-expanded="true"] {
 .usage-hosts-empty {
   color: var(--faint);
   font-size: var(--fz-sm);
+}
+.usage-hosts-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+.usage-hosts-error {
+  color: var(--err);
 }
 .picker-scope.hidden {
   display: none;

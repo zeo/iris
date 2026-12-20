@@ -3,7 +3,7 @@ import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { engine } from "../lib/engine";
-import { invoke } from "../lib/host";
+import { invoke, revealItemInDir } from "../lib/host";
 import { Usage } from "./Usage";
 
 vi.mock("../lib/host", () => ({
@@ -85,6 +85,79 @@ describe("Usage selection", () => {
     });
   });
 
+  it("keeps the saved path visible when opening its folder fails", async () => {
+    const path = "C:\\Users\\Demo\\Downloads\\iris-usage-day.csv";
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return [total("/a")];
+      if (command === "save_download") return path;
+      return [];
+    });
+    vi.mocked(revealItemInDir).mockRejectedValue(new Error("file manager unavailable"));
+    mount();
+    const button = root.querySelector<HTMLButtonElement>(".actions .btn")!;
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+
+    const status = () => root.querySelector('[role="status"]')?.textContent ?? "";
+    await vi.waitFor(() => expect(status()).toContain("Could not open its folder"));
+    expect(status()).toContain("CSV saved");
+    expect(status()).toContain(path);
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(revealItemInDir).toHaveBeenCalledWith(path);
+  });
+
+  it("reports a failed save with the original error and never tries to open its folder", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return [total("/a")];
+      if (command === "save_download") throw new Error("disk full");
+      return [];
+    });
+    mount();
+    const button = root.querySelector<HTMLButtonElement>(".actions .btn")!;
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+
+    const alert = () => root.querySelector('[role="alert"]')?.textContent ?? "";
+    await vi.waitFor(() => expect(alert()).toContain("Could not save CSV"));
+    expect(alert()).toContain("disk full");
+    expect(root.textContent).not.toContain("CSV saved");
+    expect(revealItemInDir).not.toHaveBeenCalled();
+  });
+
+  it("shows a saved path immediately and ignores a late folder error from an older export", async () => {
+    const firstSave = Promise.withResolvers<string>();
+    const firstReveal = Promise.withResolvers<void>();
+    const secondPath = "/downloads/iris-usage-week.csv";
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_usage_totals") return [total("/a")];
+      if (command === "save_download") {
+        return (args as { name: string }).name === "iris-usage-day.csv" ? firstSave.promise : secondPath;
+      }
+      return [];
+    });
+    vi.mocked(revealItemInDir).mockReturnValueOnce(firstReveal.promise).mockResolvedValueOnce(undefined);
+    mount();
+    const button = root.querySelector<HTMLButtonElement>(".actions .btn")!;
+    const status = () => root.querySelector('[role="status"]')?.textContent ?? "";
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+    expect(button.disabled).toBe(true);
+    button.click();
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "save_download")).toHaveLength(1);
+    firstSave.resolve("/downloads/iris-usage-day.csv");
+    await vi.waitFor(() => expect(status()).toContain("/downloads/iris-usage-day.csv"));
+
+    root.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+    await vi.waitFor(() => expect(status()).toContain(secondPath));
+    firstReveal.reject(new Error("old folder failure"));
+    await firstReveal.promise.catch(() => {});
+    expect(status()).toContain(secondPath);
+    expect(status()).not.toContain("Could not open its folder");
+    expect(revealItemInDir).toHaveBeenCalledWith(secondPath);
+  });
+
   it("reports a failed request for the selected period rather than an empty history", async () => {
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_usage_totals") throw new Error("offline");
@@ -132,6 +205,77 @@ describe("Usage selection", () => {
     expect(root.querySelector(".usage-host .name")?.textContent).toBe("host-0.test");
     expect(root.querySelector<HTMLElement>(".usage-host .meter span")?.style.width).toBe("25%");
     expect(invoke).toHaveBeenCalledWith("get_host_summary", expect.objectContaining({ path: "/a" }));
+  });
+
+  it("reports a failed host-history request and retries the same row and period on click", async () => {
+    const retry = Promise.withResolvers<unknown>();
+    const queries: { path: string; fromMs: number }[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_usage_totals") return [total("/a")];
+      if (command === "get_host_summary") {
+        queries.push(args as { path: string; fromMs: number });
+        if (queries.length === 1) throw new Error("offline");
+        return retry.promise;
+      }
+      return [];
+    });
+    mount();
+    const row = () => root.querySelector<HTMLButtonElement>(".row.usage");
+    const detail = () => root.querySelector(".usage-hosts");
+    await vi.waitFor(() => expect(row()).not.toBeNull());
+    row()!.click();
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("Could not load host history"));
+    expect(detail()?.textContent).not.toContain("no per-host history");
+    expect(queries).toHaveLength(1);
+
+    const button = detail()!.querySelector("button")!;
+    expect(button.textContent).toBe("Try again");
+    button.click();
+    await vi.waitFor(() => expect(queries).toHaveLength(2));
+    expect(queries[1]).toMatchObject({ path: "/a", fromMs: queries[0].fromMs });
+    expect(detail()?.textContent).toContain("loading hosts");
+    expect(detail()?.textContent).not.toContain("Could not load host history");
+    retry.resolve({ rows: [{ host: "retried.test", bytes }], hidden: 0, peak: 15 });
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("retried.test"));
+    expect(row()?.getAttribute("aria-expanded")).toBe("true");
+    expect(detail()?.textContent).not.toContain("Try again");
+  });
+
+  it("shows a successfully empty host history without a retry button", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return [total("/a")];
+      if (command === "get_host_summary") return { rows: [], hidden: 0, peak: 1 };
+      return [];
+    });
+    mount();
+    await vi.waitFor(() => expect(root.querySelector(".row.usage")).not.toBeNull());
+    root.querySelector<HTMLButtonElement>(".row.usage")!.click();
+    await vi.waitFor(() => expect(root.querySelector(".usage-hosts")?.textContent).toContain("no per-host history"));
+    expect(root.querySelector(".usage-hosts button")).toBeNull();
+  });
+
+  it("ignores a host-history failure that arrives after expanding a different app", async () => {
+    const first = Promise.withResolvers<never>();
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_usage_totals") return [total("/a"), total("/b")];
+      if (command === "get_host_summary") {
+        if ((args as { path: string }).path === "/a") return first.promise;
+        return { rows: [], hidden: 0, peak: 1 };
+      }
+      return [];
+    });
+    mount();
+    const rows = () => root.querySelectorAll<HTMLButtonElement>(".row.usage");
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    rows()[0].click();
+    expect(root.querySelector(".usage-hosts")?.textContent).toContain("loading hosts");
+    rows()[1].click();
+    await vi.waitFor(() => expect(root.querySelector(".usage-hosts")?.textContent).toContain("no per-host history"));
+
+    first.reject(new Error("delayed failure"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(root.querySelector(".usage-hosts")?.textContent).toContain("no per-host history");
+    expect(root.querySelector(".usage-hosts button")).toBeNull();
   });
 
   it("skips hosts for a missing app but restores its open row when it returns", async () => {

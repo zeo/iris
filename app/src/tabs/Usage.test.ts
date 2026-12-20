@@ -168,6 +168,60 @@ describe("Usage selection", () => {
     expect(root.querySelector<HTMLButtonElement>(".actions .btn")!.disabled).toBe(true);
   });
 
+  it("retries a failed history in place without issuing duplicate requests", async () => {
+    localStorage.setItem("usage.span", JSON.stringify("week"));
+    const pending = Promise.withResolvers<unknown[]>();
+    const requests: { fromMs: number; toMs: number }[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_usage_totals") {
+        requests.push(args as typeof requests[number]);
+        if (requests.length === 1) throw new Error("temporarily unavailable");
+        return pending.promise;
+      }
+      return [];
+    });
+    mount();
+    const retry = () => root.querySelector<HTMLButtonElement>(".empty button");
+    await vi.waitFor(() => expect(retry()?.textContent).toBe("Try again"));
+    const button = retry()!;
+    button.click();
+    button.click();
+    expect(requests).toHaveLength(2);
+    for (const { fromMs, toMs } of requests) {
+      expect(Math.round((toMs - fromMs) / 86_400_000)).toBe(7);
+    }
+    expect(root.querySelector("[aria-pressed=true]")?.textContent).toBe("week");
+    expect(root.textContent).toContain("Loading history");
+    expect(root.querySelector<HTMLButtonElement>(".actions .btn")!.disabled).toBe(true);
+    pending.resolve([total("/recovered")]);
+    await vi.waitFor(() => expect(root.querySelector(".row.usage .name")?.textContent).toBe("recovered"));
+    expect(retry()).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>(".actions .btn")!.disabled).toBe(false);
+  });
+
+  it("does not replace a different period with the result of an earlier retry", async () => {
+    const pending = Promise.withResolvers<unknown[]>();
+    let count = 0;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") {
+        if (++count === 1) throw new Error("temporarily unavailable");
+        if (count === 2) return pending.promise;
+      }
+      return [];
+    });
+    mount();
+    const retry = () => root.querySelector<HTMLButtonElement>(".empty button");
+    await vi.waitFor(() => expect(retry()).not.toBeNull());
+    retry()!.click();
+    root.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
+    await vi.waitFor(() => expect(root.textContent).toContain("No history yet"));
+    pending.resolve([total("/obsolete")]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(root.textContent).toContain("No history yet");
+    expect(root.textContent).not.toContain("obsolete");
+    expect(retry()).toBeNull();
+  });
+
   it("does not show zero-byte totals while loading or after the selected period fails", async () => {
     const day = Promise.withResolvers<unknown[]>();
     const week = Promise.withResolvers<unknown[]>();

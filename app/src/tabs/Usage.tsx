@@ -57,7 +57,7 @@ export function Usage() {
 
   // key on the engine's online state too, so history loads once the service
   // connects even if this tab was opened during startup
-  const [totals] = createResource(
+  const [totals, { refetch: refetchTotals }] = createResource(
     () => ({ span: span(), online: engine.online() }),
     async ({ span: s }): Promise<AppTotal[] | null> => {
       try {
@@ -299,6 +299,11 @@ export function Usage() {
                 ? "The engine couldn't return usage history. It may be offline, or the history store is unavailable."
                 : `Iris keeps a rolling record of how much each app sends and receives. This ${span()}'s totals show up here once traffic is recorded.`}
             </p>
+            <Show when={!totals.loading && loadError()}>
+              <button class="btn" type="button" onClick={() => {
+                if (!totals.loading && loadError()) void refetchTotals();
+              }}>Try again</button>
+            </Show>
           </div>
         }
       >

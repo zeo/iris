@@ -42,6 +42,18 @@ impl Default for TrayGraph {
     }
 }
 
+impl TrayGraph {
+    // Drop old samples even when no tray exists. An empty tooltip and absent
+    // columns mean the default app tooltip/icon are already displayed.
+    fn discard_session(&mut self) -> (bool, bool) {
+        self.history.clear();
+        self.last_rates = None;
+        let reset_tooltip = !self.shown_tooltip.is_empty();
+        self.shown_tooltip.clear();
+        (reset_tooltip, self.shown_columns.take().is_some())
+    }
+}
+
 pub struct TrayGraphState(pub Mutex<TrayGraph>);
 
 impl Default for TrayGraphState {
@@ -76,6 +88,24 @@ pub fn push(app: &ceri::AppHandle, down: u64, up: u64) {
             let pixels = render(&bars);
             tray.set_icon(ceri::png_from_rgba(SIZE as u32, SIZE as u32, pixels.as_flattened()));
             graph.shown_columns = Some(bars);
+        }
+    }
+}
+
+/// Stop reporting the previous engine's rates. Failed reconnects never redraw
+/// an already reset tray. The next real tick uses the normal live path.
+pub fn disconnected(app: &ceri::AppHandle) {
+    let mut graph = STATE.0.lock().unwrap_or_else(|error| error.into_inner());
+    let (reset_tooltip, reset_icon) = graph.discard_session();
+    if !reset_tooltip && !reset_icon {
+        return;
+    }
+    if let Some(tray) = app.tray() {
+        if reset_tooltip {
+            tray.set_tooltip("Iris");
+        }
+        if reset_icon {
+            tray.set_icon(crate::ICON.to_vec());
         }
     }
 }
@@ -207,6 +237,27 @@ mod tests {
         let after = columns(&history);
         assert_eq!(after[COLUMNS - 2], (1, 15));
         assert_eq!(after[COLUMNS - 1], (0, 0));
+    }
+
+    #[test]
+    fn disconnect_discards_old_samples_and_resets_only_displayed_outputs() {
+        for enabled in [false, true] {
+            let mut graph = super::TrayGraph { enabled, ..Default::default() };
+            assert_eq!(graph.discard_session(), (false, false));
+            graph.history.push_back((1_000_000, 32_768));
+            graph.last_rates = Some((1_000_000, 32_768));
+            graph.shown_tooltip.push_str("old rates");
+            if graph.enabled {
+                graph.shown_columns = Some(columns(&graph.history));
+            }
+            assert_eq!(graph.discard_session(), (true, enabled));
+            assert!(graph.history.is_empty());
+            assert_eq!(graph.last_rates, None);
+            assert_eq!(graph.enabled, enabled);
+            for _ in 0..63 {
+                assert_eq!(graph.discard_session(), (false, false));
+            }
+        }
     }
 
     #[test]

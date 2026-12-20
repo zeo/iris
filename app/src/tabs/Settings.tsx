@@ -13,6 +13,7 @@ import {
   showNotifications,
   notificationChange,
   infoCards,
+  infoCardChange,
   setInfoCard,
   setTrayGraph,
   trayGraph,
@@ -58,6 +59,14 @@ export function Settings() {
       case "failed": return "Could not confirm the Info cards change. Try again.";
       default: return "";
     }
+  };
+  const infoCardMessage = () => {
+    const change = infoCardChange();
+    if (!change) return "";
+    const name = CARD_KINDS.find((kind) => kind.id === change.kind)?.name ?? change.kind;
+    return change.status === "saving"
+      ? `Changing ${name}…`
+      : `Could not confirm the Info card change for ${name}. Try again.`;
   };
   const [atLogin, setAtLogin] = createSignal(false);
   const [planErr, setPlanErr] = createSignal("");
@@ -308,16 +317,21 @@ export function Settings() {
                 </div>
                 <button
                   class="rocker"
+                  type="button"
                   role="switch"
                   aria-checked={infoCards()[kind.id]}
                   aria-label={kind.name}
-                  onClick={() => setInfoCard(kind.id, !infoCards()[kind.id])}
+                  aria-disabled={notificationsBusy() || infoCardChange()?.status === "saving"}
+                  onClick={() => void setInfoCard(kind.id, !infoCards()[kind.id])}
                 >
                   <span class="knob" />
                 </button>
               </div>
             )}
           </For>
+          <div classList={{ "set-actions": !!infoCardMessage() }}>
+            <span class="set-msg" role="status">{infoCardMessage()}</span>
+          </div>
         </Show>
         <div class="set-row">
           <div class="set-meta">

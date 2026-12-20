@@ -26,6 +26,7 @@ interface HostPrefs {
 const [showNotifications, setNotificationsSignal] = createSignal(true);
 const [notificationChange, setNotificationChange] = createSignal<"loading" | "idle" | "saving" | "failed">("loading");
 const [infoCards, setInfoCardsSignal] = createSignal<InfoCards>(ALL_CARDS);
+const [infoCardChange, setInfoCardChange] = createSignal<{ kind: InfoKind; status: "saving" | "failed" }>();
 const [trayGraph, setTrayGraphSignal] = createSignal(true);
 
 const host = <T>(command: string, args?: Record<string, unknown>): Promise<T | undefined> => {
@@ -50,11 +51,24 @@ const setShowNotifications = async (enabled: boolean) => {
     setNotificationChange("failed");
   }
 };
-const setInfoCards = (cards: InfoCards) => {
-  setInfoCardsSignal(cards);
-  void host("set_info_cards", { cards });
+const setInfoCard = async (kind: InfoKind, enabled: boolean) => {
+  const masterStatus = notificationChange();
+  if (!showNotifications() || masterStatus === "loading" || masterStatus === "saving" ||
+      infoCardChange()?.status === "saving" || enabled === infoCards()[kind]) return;
+  // The host updates the entire map. Base each change on confirmed values and
+  // finish it before accepting a write for another category.
+  const cards = { ...infoCards(), [kind]: enabled };
+  setInfoCardChange({ kind, status: "saving" });
+  try {
+    await invoke<void>("set_info_cards", { cards });
+    batch(() => {
+      setInfoCardsSignal(cards);
+      setInfoCardChange(undefined);
+    });
+  } catch {
+    setInfoCardChange({ kind, status: "failed" });
+  }
 };
-const setInfoCard = (kind: InfoKind, enabled: boolean) => setInfoCards({ ...infoCards(), [kind]: enabled });
 const setTrayGraph = (enabled: boolean): boolean => {
   setTrayGraphSignal(enabled);
   void host("set_tray_graph", { enabled });
@@ -74,7 +88,7 @@ const legacy = (key: string): unknown => {
 
 void host<HostPrefs | null>("host_prefs").then((prefs) => {
   if (prefs === undefined) return;
-  let migrationWrite: Promise<unknown> | undefined;
+  const migrationWrites: Promise<unknown>[] = [];
   if (prefs) {
     setNotificationsSignal(prefs.notifications);
     setInfoCardsSignal({ ...ALL_CARDS, ...prefs.info_cards });
@@ -84,10 +98,14 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
     const notifications = legacy("settings.notifications");
     if (typeof notifications === "boolean") {
       setNotificationsSignal(notifications);
-      migrationWrite = host("set_notifications_enabled", { enabled: notifications });
+      migrationWrites.push(host("set_notifications_enabled", { enabled: notifications }));
     }
     const cards = legacy("settings.infoCards");
-    if (cards && typeof cards === "object") setInfoCards({ ...ALL_CARDS, ...(cards as Partial<InfoCards>) });
+    if (cards && typeof cards === "object") {
+      const merged = { ...ALL_CARDS, ...(cards as Partial<InfoCards>) };
+      setInfoCardsSignal(merged);
+      migrationWrites.push(host("set_info_cards", { cards: merged }));
+    }
     const graph = legacy("settings.trayGraph");
     if (typeof graph === "boolean") setTrayGraph(graph);
   }
@@ -96,7 +114,7 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
   } catch {
     /* storage unavailable */
   }
-  return migrationWrite;
+  return Promise.all(migrationWrites);
 }).finally(() => setNotificationChange("idle"));
 
 
@@ -107,6 +125,7 @@ export {
   setShowNotifications,
   notificationChange,
   infoCards,
+  infoCardChange,
   setInfoCard,
   trayGraph,
   setTrayGraph,

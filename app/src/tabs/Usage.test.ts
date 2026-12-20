@@ -168,6 +168,45 @@ describe("Usage selection", () => {
     expect(root.querySelector<HTMLButtonElement>(".actions .btn")!.disabled).toBe(true);
   });
 
+  it("does not show zero-byte totals while loading or after the selected period fails", async () => {
+    const day = Promise.withResolvers<unknown[]>();
+    const week = Promise.withResolvers<unknown[]>();
+    let active = day;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return active.promise;
+      return [];
+    });
+    mount();
+    const amounts = () => Array.from(root.querySelectorAll(".tiles .tile .v"), (cell) => cell.textContent).slice(0, 2);
+    try {
+      expect(amounts()).toEqual(["–", "–"]);
+      expect(root.textContent).toContain("Loading history");
+      day.resolve([total("/a")]);
+      await vi.waitFor(() => expect(amounts()).toEqual(["10 B", "5 B"]));
+
+      active = week;
+      root.querySelectorAll<HTMLButtonElement>(".seg button")[1].click();
+      expect(amounts()).toEqual(["–", "–"]);
+      week.reject(new Error("unavailable"));
+      await vi.waitFor(() => expect(root.textContent).toContain("Couldn't load history"));
+      expect(amounts()).toEqual(["–", "–"]);
+    } finally {
+      day.resolve([]);
+      week.resolve([]);
+    }
+  });
+
+  it("retains genuine zero-byte totals from a successful period", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_usage_totals") return [{ app: "/idle", sent: 0, recv: 0 }];
+      return [];
+    });
+    mount();
+    const amounts = () => Array.from(root.querySelectorAll(".tiles .tile .v"), (cell) => cell.textContent).slice(0, 2);
+    await vi.waitFor(() => expect(root.querySelector(".row.usage .name")?.textContent).toBe("idle"));
+    expect(amounts()).toEqual(["0 B", "0 B"]);
+  });
+
   it("ignores an error that arrives after switching to an empty period", async () => {
     const day = Promise.withResolvers<never>();
     let first = true;

@@ -158,6 +158,7 @@ export function Usage() {
   const hostSummary = () => hostData() ?? NO_HOSTS;
   const totalDown = () => list().reduce((n, a) => n + a.recv, 0);
   const totalUp = () => list().reduce((n, a) => n + a.sent, 0);
+  const totalLabel = (read: () => number) => !totals.loading && totals() != null ? bytes(read()) : "–";
   const peak = createMemo(() => list().reduce((m, a) => Math.max(m, a.sent + a.recv), 1));
 
   const [exportResult, setExportResult] = createSignal<CsvExport>();
@@ -262,8 +263,8 @@ export function Usage() {
       </Show>
 
       <div class="tiles">
-        <div class="tile"><div class="k">downloaded</div><div class="v">{bytes(totalDown())}</div></div>
-        <div class="tile"><div class="k">uploaded</div><div class="v">{bytes(totalUp())}</div></div>
+        <div class="tile"><div class="k">downloaded</div><div class="v">{totalLabel(totalDown)}</div></div>
+        <div class="tile"><div class="k">uploaded</div><div class="v">{totalLabel(totalUp)}</div></div>
         <div class="tile">
           <div class="k">top app</div>
           <div class="v" style={{ "font-size": "var(--fz-h)" }}>{list()[0] ? fileName(list()[0].app) : "–"}</div>

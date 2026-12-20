@@ -6,9 +6,9 @@
 //! - accounting polls sock_diag once a second and diffs each TCP socket's
 //!   tcp_info byte counters, attributing the delta to the owning pid. between
 //!   full dumps it looks up only the sockets it knows and the flows the TCP
-//!   state tracepoint reports (see [`sockets::Sampler`]); UDP bytes
-//!   come from conntrack where it is available. this feeds the identical
-//!   [`Aggregator`], so the service is unchanged
+//!   state tracepoint queued since the last poll (see [`sockets::Sampler`]);
+//!   UDP bytes come from conntrack where it is available. this feeds the
+//!   identical [`Aggregator`], so the service is unchanged
 //! - a sock_diag destroy subscription records the final counter delta when an
 //!   observed TCP socket closes between accounting snapshots
 //! - a perf tracepoint records the process and tuple for connections whose full
@@ -21,7 +21,9 @@ use crate::ct;
 use crate::dns::{self, DnsMap};
 use crate::proc::{self, PidCache};
 use crate::sockets::{self, SockInfo};
-use crate::trace::{DatagramBytes, DatagramListener, FlowKey, FlowOwner, OwnerListener};
+use crate::trace::{
+    DatagramBytes, DatagramListener, FlowKey, FlowListener, FlowOwner, OwnerListener,
+};
 use iris_core::{AdapterKind, Aggregator, Direction, Endpoint, Protocol};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -81,6 +83,9 @@ impl Monitor {
         let owner_listener = OwnerListener::open()
             .inspect_err(|error| tracing::warn!("short TCP attribution unavailable: {error}"))
             .ok();
+        let flow_listener = FlowListener::open()
+            .inspect_err(|error| tracing::warn!("TCP flow reports unavailable: {error}"))
+            .ok();
         let datagram_listener = DatagramListener::open()
             .inspect_err(|error| tracing::warn!("event-backed UDP accounting unavailable: {error}"))
             .ok();
@@ -90,7 +95,6 @@ impl Monitor {
             .inspect_err(|error| tracing::warn!("DNS name capture unavailable: {error}"))
             .ok();
         let udp_events_active = Arc::new(AtomicBool::new(datagram_listener.is_some()));
-        let flows_reported = owner_listener.is_some();
         let sources = EventSources {
             owners: owner_listener,
             closes: close_listener,
@@ -128,7 +132,7 @@ impl Monitor {
                         snapshots,
                         tcp_rx,
                         udp_events_active,
-                        flows_reported,
+                        flow_listener,
                     )
                 })?
         };
@@ -216,7 +220,7 @@ fn accounting_loop(
     snapshots: DnsMap,
     network_events: std::sync::mpsc::Receiver<NetworkEvent>,
     udp_events_active: Arc<AtomicBool>,
-    mut flows_reported: bool,
+    mut flow_listener: Option<FlowListener>,
 ) {
     let AccountingShared {
         cache,
@@ -233,20 +237,25 @@ fn accounting_loop(
     let mut socket_owners = proc::SocketOwners::new();
     let mut sampler = sockets::Sampler::new();
     let mut opened = HashSet::new();
+    let mut flows = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
         let events: Vec<NetworkEvent> = network_events.try_iter().collect();
+        if flow_listener.as_ref().is_some_and(FlowListener::failed) {
+            tracing::warn!("TCP flow reports stopped: their tracepoint failed");
+            flow_listener = None;
+        }
+        let flows_complete = flow_listener
+            .as_mut()
+            .is_some_and(|listener| listener.drain(&mut flows));
         opened.clear();
         let mut connecting = Vec::new();
-        for event in &events {
-            match event {
-                NetworkEvent::Flow(flow) if flow.local.1 == 0 => connecting.push(flow.remote),
-                NetworkEvent::Flow(flow) => {
-                    opened.insert((flow.local, flow.remote));
-                }
-                NetworkEvent::FlowsStopped => flows_reported = false,
-                _ => {}
+        for flow in flows.drain(..) {
+            if flow.local.1 == 0 {
+                connecting.push(flow.remote);
+            } else {
+                opened.insert((flow.local, flow.remote));
             }
         }
         // a connect is reported before its local port is chosen, so it can
@@ -256,7 +265,7 @@ fn accounting_loop(
         let unnamed_connect = connecting
             .iter()
             .any(|remote| !opened.iter().any(|(_, flow_remote)| flow_remote == remote));
-        let full = unnamed_connect || !flows_reported;
+        let full = unnamed_connect || !flows_complete;
         // sample first, so every socket listed already has its fd and the
         // owner lookup only has to find the ones it has not seen before
         let mut socks = sampler.sample(opened.iter().copied(), full);
@@ -300,7 +309,6 @@ fn accounting_loop(
                         record_recent_flow(&recent_flows, &owner.path, remote);
                     }
                 }
-                NetworkEvent::Flow(_) | NetworkEvent::FlowsStopped => {}
                 NetworkEvent::Datagram(bytes) => {
                     if bytes.sent != 0 || bytes.recv != 0 {
                         let path = resolve_path(&cache, bytes.pid).unwrap_or(bytes.path);
@@ -469,10 +477,6 @@ fn account_closed_tcp(
 
 enum NetworkEvent {
     Owner(FlowOwner),
-    /// a TCP state change, which may be a socket the accounting has not seen
-    Flow(FlowKey),
-    /// the TCP state tracepoint failed, so no more flows will be reported
-    FlowsStopped,
     Closed(SockInfo),
     Datagram(DatagramBytes),
 }
@@ -503,13 +507,13 @@ fn network_event_loop(
     sender: std::sync::mpsc::Sender<NetworkEvent>,
 ) {
     let mut found_owners = Vec::new();
-    let mut flows = Vec::new();
     let mut closed = Vec::new();
     let mut bytes = Vec::new();
     let mut polls: Vec<libc::pollfd> = Vec::new();
     // while datagrams flow they are read in 100 ms batches, as before; once a
     // batch comes back empty the thread sleeps until the next one arrives, a
-    // short connection changes state, a socket closes or the monitor stops
+    // process changes a connection's state, a socket closes or the monitor
+    // stops
     let mut datagrams_flowing = false;
     let EventSources {
         mut owners,
@@ -574,9 +578,6 @@ fn network_event_loop(
         if failed(owner_polls) {
             tracing::warn!("short TCP attribution stopped: its tracepoint failed");
             owners = None;
-            if sender.send(NetworkEvent::FlowsStopped).is_err() {
-                return;
-            }
         }
         if failed(close_polls) && closes.is_some() {
             tracing::warn!("TCP close accounting stopped: its subscription failed");
@@ -597,15 +598,10 @@ fn network_event_loop(
         }
 
         if let Some(listener) = owners.as_mut() {
-            listener.drain(&mut found_owners, &mut flows);
+            listener.drain(&mut found_owners);
         }
         for owner in found_owners.drain(..) {
             if sender.send(NetworkEvent::Owner(owner)).is_err() {
-                return;
-            }
-        }
-        for flow in flows.drain(..) {
-            if sender.send(NetworkEvent::Flow(flow)).is_err() {
                 return;
             }
         }

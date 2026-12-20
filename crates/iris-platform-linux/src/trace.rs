@@ -11,11 +11,13 @@ use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
 
 const PERF_TYPE_TRACEPOINT: u32 = 2;
+const PERF_RECORD_LOST: u32 = 2;
 const PERF_RECORD_SAMPLE: u32 = 9;
 const PERF_SAMPLE_TID: u64 = 1 << 1;
 const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const DATA_PAGES: usize = 8;
+const STATE_PAGES: usize = 4;
 // perf_event_attr flag bit: wake readers by bytes written, not by sample count
 const PERF_ATTR_WATERMARK: u64 = 1 << 14;
 // _IOW('$', 6, char *) in the generic ioctl encoding (x86, arm, riscv, ...)
@@ -34,7 +36,16 @@ const DATAGRAM_FILTERS: &[&str] = &[
     "protocol == 17 && (family == 2 || family == 10) && ret > 0 && !(flags & 2)",
     "protocol == 17 && (family == 2 || family == 10) && ret > 0",
 ];
-const OWNER_FILTERS: &[&str] = &["protocol == 6"];
+// a state change made in hard irq, softirq or NMI context (common_flags 0x08,
+// 0x10, 0x40) carries the pid of whatever task the interrupt landed on, so
+// only changes a process makes itself, such as its connect or close, can name
+// an owner; those wake the reader, the rest wait for the accounting tick
+const OWNER_FILTERS: &[&str] = &[
+    "protocol == 6 && sport != 0 && dport != 0 && !(common_flags & 0x58)",
+    "protocol == 6",
+];
+const INTERRUPT_CONTEXT: u8 = 0x58;
+const FLOW_FILTERS: &[&str] = &["protocol == 6"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FlowKey {
@@ -62,26 +73,8 @@ pub struct OwnerListener {
 
 impl OwnerListener {
     pub fn open() -> io::Result<Self> {
-        let root = trace_root().ok_or_else(|| io::Error::other("tracefs is unavailable"))?;
-        let event = root.join("events/sock/inet_sock_set_state");
-        let id = std::fs::read_to_string(event.join("id"))?
-            .trim()
-            .parse::<u64>()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let fields = Fields::parse(&std::fs::read_to_string(event.join("format"))?)?;
-        let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as i32;
-        let mut rings = Vec::new();
-        for cpu in 0..cpus {
-            if let Ok(ring) = PerfRing::open(id, cpu, OWNER_FILTERS, Wakeup::EachSample) {
-                rings.push(ring);
-            }
-        }
-        if rings.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cannot open the TCP state tracepoint on any CPU",
-            ));
-        }
+        let (id, fields) = state_event()?;
+        let rings = open_event_rings(id, OWNER_FILTERS, Wakeup::EachSample, STATE_PAGES)?;
         Ok(Self { rings, fields })
     }
 
@@ -90,22 +83,19 @@ impl OwnerListener {
         self.rings.iter().map(|ring| ring.fd.as_raw_fd())
     }
 
-    /// read every waiting sample without blocking. `flows` gets the flow of
-    /// every state change, including a connect whose local port is not yet
-    /// chosen (port 0) and a change in softirq context, which has no owner
-    pub fn drain(&mut self, owners: &mut Vec<FlowOwner>, flows: &mut Vec<FlowKey>) {
+    /// read every waiting sample without blocking
+    pub fn drain(&mut self, owners: &mut Vec<FlowOwner>) {
         for ring in &mut self.rings {
             ring.drain(|sample| {
                 let Some((pid, raw)) = parse_sample(sample) else {
                     return;
                 };
-                let Some(key) = self.fields.flow(raw) else {
-                    return;
-                };
-                flows.push(key);
-                if key.local.1 == 0 {
+                if self.fields.in_interrupt(raw) != Some(false) {
                     return;
                 }
+                let Some(key) = self.fields.flow(raw).filter(|key| key.local.1 != 0) else {
+                    return;
+                };
                 let Some(path) = proc::image_path_of(pid) else {
                     return;
                 };
@@ -113,6 +103,63 @@ impl OwnerListener {
             });
         }
     }
+}
+
+/// every TCP state change, read on the accounting tick without waking anyone
+pub struct FlowListener {
+    rings: Vec<PerfRing>,
+    fields: Fields,
+}
+
+impl FlowListener {
+    pub fn open() -> io::Result<Self> {
+        let (id, fields) = state_event()?;
+        let rings = open_event_rings(id, FLOW_FILTERS, Wakeup::HalfRing, STATE_PAGES)?;
+        Ok(Self { rings, fields })
+    }
+
+    /// true once a ring's event has failed, so no more flows will arrive
+    pub fn failed(&self) -> bool {
+        let mut polls: Vec<libc::pollfd> = self
+            .rings
+            .iter()
+            .map(|ring| libc::pollfd {
+                fd: ring.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: polls is a live array of pollfd and its length is passed
+        unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 0) };
+        polls
+            .iter()
+            .any(|poll| poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+    }
+
+    /// read every waiting state change without blocking. `flows` gets the
+    /// flow of each, including a connect whose local port is not yet chosen
+    /// (port 0). false when a ring ran out of room and dropped changes, so
+    /// some flows are missing
+    pub fn drain(&mut self, flows: &mut Vec<FlowKey>) -> bool {
+        let mut complete = true;
+        for ring in &mut self.rings {
+            ring.drain(|sample| {
+                if let Some(key) = parse_record(sample).and_then(|(_, raw)| self.fields.flow(raw)) {
+                    flows.push(key);
+                }
+            });
+            complete &= !std::mem::take(&mut ring.lost);
+        }
+        complete
+    }
+}
+
+fn state_event() -> io::Result<(u64, Fields)> {
+    let root = trace_root().ok_or_else(|| io::Error::other("tracefs is unavailable"))?;
+    let event = root.join("events/sock/inet_sock_set_state");
+    let id = read_event_id(&event)?;
+    let fields = Fields::parse(&std::fs::read_to_string(event.join("format"))?)?;
+    Ok((id, fields))
 }
 
 pub struct DatagramListener {
@@ -132,7 +179,7 @@ impl DatagramListener {
         let exec_fields = ExecFields::parse(&std::fs::read_to_string(exec.join("format"))?)?;
         // exec paths only matter once a datagram needs one, so their rings
         // wake the reader only when half full rather than on every exec
-        let exec_rings = open_event_rings(exec_id, &[], Wakeup::HalfRing)?;
+        let exec_rings = open_event_rings(exec_id, &[], Wakeup::HalfRing, DATA_PAGES)?;
         Ok(Self {
             rings,
             exec_rings,
@@ -209,7 +256,8 @@ fn open_datagram_rings(name: &str, sent: bool) -> io::Result<Vec<DatagramRing>> 
     let event = root.join("events/sock").join(name);
     let id = read_event_id(&event)?;
     let fields = LengthFields::parse(&std::fs::read_to_string(event.join("format"))?)?;
-    Ok(open_event_rings(id, DATAGRAM_FILTERS, Wakeup::EachSample)?
+    let rings = open_event_rings(id, DATAGRAM_FILTERS, Wakeup::EachSample, DATA_PAGES)?;
+    Ok(rings
         .into_iter()
         .map(|ring| DatagramRing { ring, fields, sent })
         .collect())
@@ -222,10 +270,15 @@ fn read_event_id(event: &Path) -> io::Result<u64> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn open_event_rings(id: u64, filters: &[&str], wakeup: Wakeup) -> io::Result<Vec<PerfRing>> {
+fn open_event_rings(
+    id: u64,
+    filters: &[&str],
+    wakeup: Wakeup,
+    pages: usize,
+) -> io::Result<Vec<PerfRing>> {
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as i32;
     let rings = (0..cpus)
-        .filter_map(|cpu| PerfRing::open(id, cpu, filters, wakeup).ok())
+        .filter_map(|cpu| PerfRing::open(id, cpu, filters, wakeup, pages).ok())
         .collect::<Vec<_>>();
     if rings.is_empty() {
         return Err(io::Error::new(
@@ -274,15 +327,23 @@ struct PerfRing {
     data_offset: usize,
     data_size: usize,
     scratch: Vec<u8>,
+    // the kernel dropped samples for lack of room since this was last cleared
+    lost: bool,
 }
 
 impl PerfRing {
-    fn open(event_id: u64, cpu: i32, filters: &[&str], wakeup: Wakeup) -> io::Result<Self> {
+    fn open(
+        event_id: u64,
+        cpu: i32,
+        filters: &[&str],
+        wakeup: Wakeup,
+        pages: usize,
+    ) -> io::Result<Self> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let (flags, wakeup_events) = match wakeup {
             Wakeup::EachSample => (0, 1),
             // wakeup_watermark shares wakeup_events' field: a byte count
-            Wakeup::HalfRing => (PERF_ATTR_WATERMARK, (page * DATA_PAGES / 2) as u32),
+            Wakeup::HalfRing => (PERF_ATTR_WATERMARK, (page * pages / 2) as u32),
         };
         let attr = PerfEventAttr {
             kind: PERF_TYPE_TRACEPOINT,
@@ -309,7 +370,7 @@ impl PerfRing {
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         set_filter(&fd, filters);
-        let mapping_len = page * (1 + DATA_PAGES);
+        let mapping_len = page * (1 + pages);
         let mapping = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -343,6 +404,7 @@ impl PerfRing {
             data_offset,
             data_size,
             scratch: Vec::new(),
+            lost: false,
         })
     }
 
@@ -351,6 +413,11 @@ impl PerfRing {
         let head = unsafe { read_u64(self.mapping.add(1024)) };
         fence(Ordering::Acquire);
         let mut tail = unsafe { read_u64(self.mapping.add(1032)) };
+        // a ring this close to full may have had no room for a sample, whose
+        // loss record is only written once a later sample finds room
+        if head.saturating_sub(tail) > self.data_size.saturating_sub(512) as u64 {
+            self.lost = true;
+        }
         let mut records = 0;
         while tail < head {
             let mut header = [0u8; 8];
@@ -359,13 +426,16 @@ impl PerfRing {
             let size = u16::from_ne_bytes(header[6..8].try_into().unwrap()) as usize;
             if size < 8 || size > self.data_size || size as u64 > head - tail {
                 tail = head;
+                self.lost = true;
                 break;
             }
             self.scratch.resize(size, 0);
             let mut record = std::mem::take(&mut self.scratch);
             self.copy_from_ring(tail as usize, &mut record);
-            if kind == PERF_RECORD_SAMPLE {
-                visit(&record[8..]);
+            match kind {
+                PERF_RECORD_SAMPLE => visit(&record[8..]),
+                PERF_RECORD_LOST => self.lost = true,
+                _ => {}
             }
             self.scratch = record;
             tail += size as u64;
@@ -449,13 +519,18 @@ unsafe fn write_u64(pointer: *mut u8, value: u64) {
 }
 
 fn parse_sample(sample: &[u8]) -> Option<(u32, &[u8])> {
+    parse_record(sample).filter(|(pid, _)| *pid != 0)
+}
+
+/// the pid and raw tracepoint data of a sample, pid 0 (an idle CPU) included
+fn parse_record(sample: &[u8]) -> Option<(u32, &[u8])> {
     if sample.len() < 12 {
         return None;
     }
     let pid = u32::from_ne_bytes(sample[0..4].try_into().ok()?);
     let raw_len = u32::from_ne_bytes(sample[8..12].try_into().ok()?) as usize;
     let raw = sample.get(12..12 + raw_len)?;
-    (pid != 0).then_some((pid, raw))
+    Some((pid, raw))
 }
 
 #[derive(Clone, Copy)]
@@ -465,6 +540,7 @@ struct Field {
 }
 
 struct Fields {
+    common_flags: Field,
     sport: Field,
     dport: Field,
     family: Field,
@@ -568,6 +644,7 @@ impl Fields {
                 })
         };
         Ok(Self {
+            common_flags: find("common_flags")?,
             sport: find("sport")?,
             dport: find("dport")?,
             family: find("family")?,
@@ -577,6 +654,10 @@ impl Fields {
             saddr_v6: find("saddr_v6")?,
             daddr_v6: find("daddr_v6")?,
         })
+    }
+
+    fn in_interrupt(&self, raw: &[u8]) -> Option<bool> {
+        Some(read_u8(raw, self.common_flags)? & INTERRUPT_CONTEXT != 0)
     }
 
     fn flow(&self, raw: &[u8]) -> Option<FlowKey> {
@@ -628,6 +709,10 @@ fn parse_field(line: &str, name: &str) -> Option<Field> {
         offset: number("offset:")?,
         size: number("size:")?,
     })
+}
+
+fn read_u8(raw: &[u8], field: Field) -> Option<u8> {
+    (field.size == 1).then(|| raw.get(field.offset).copied())?
 }
 
 fn read_u16(raw: &[u8], field: Field) -> Option<u16> {
@@ -700,42 +785,127 @@ mod tests {
         assert_eq!((sent, recv), (2000, 2000));
     }
 
-    // needs root and tracefs like the test above. a connection's state
-    // changes name both of its sockets, the accepted one included, whose
-    // changes run in softirq context with no owner to report
-    #[test]
-    fn owner_listener_reports_the_flows_of_both_ends() {
-        let Ok(mut listener) = OwnerListener::open() else {
-            return;
-        };
+    // one test floods the TCP state tracepoint, which fills every listener's
+    // ring for that CPU, so the tests that read it run one at a time
+    static STATE_TRACEPOINT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn loopback_connection() -> (
+        std::net::TcpListener,
+        std::net::TcpStream,
+        std::net::TcpStream,
+        FlowKey,
+    ) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
-        let (_accepted, _) = server.accept().unwrap();
+        let (accepted, _) = server.accept().unwrap();
         let endpoint = |address: std::net::SocketAddr| (address.ip(), address.port());
         let outbound = FlowKey {
             local: endpoint(client.local_addr().unwrap()),
             remote: endpoint(client.peer_addr().unwrap()),
         };
-        let inbound = FlowKey {
-            local: outbound.remote,
-            remote: outbound.local,
+        (server, client, accepted, outbound)
+    }
+
+    fn reversed(flow: FlowKey) -> FlowKey {
+        FlowKey {
+            local: flow.remote,
+            remote: flow.local,
+        }
+    }
+
+    // needs root and tracefs like the test above. a connection's state
+    // changes name both of its sockets, the accepted one included, whose
+    // changes run in softirq context
+    #[test]
+    fn flow_listener_reports_the_flows_of_both_ends() {
+        let _serial = STATE_TRACEPOINT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(mut listener) = FlowListener::open() else {
+            return;
         };
-        let (mut owners, mut flows) = (Vec::new(), Vec::new());
+        let (_server, _client, _accepted, outbound) = loopback_connection();
+        let mut flows = Vec::new();
         for _ in 0..20 {
-            listener.drain(&mut owners, &mut flows);
-            if flows.contains(&outbound) && flows.contains(&inbound) {
+            listener.drain(&mut flows);
+            if flows.contains(&outbound) && flows.contains(&reversed(outbound)) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(flows.contains(&outbound));
-        assert!(flows.contains(&inbound));
-        assert!(owners.iter().all(|owner| owner.key.local.1 != 0));
+        assert!(flows.contains(&reversed(outbound)));
+        assert!(!listener.failed());
+    }
+
+    // needs root and tracefs like the test above. state changes made on one
+    // CPU faster than a tick reads them overflow its ring, and a drain then
+    // says some flows are missing, so the accounting falls back to a full dump
+    #[test]
+    fn flow_listener_reports_a_full_ring() {
+        let _serial = STATE_TRACEPOINT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(mut listener) = FlowListener::open() else {
+            return;
+        };
+        let pinned = std::thread::spawn(|| {
+            // SAFETY: a zeroed cpu_set_t is a valid empty set, and the call
+            // reads only the set it is given for the calling thread
+            unsafe {
+                let mut cpus: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(0, &mut cpus);
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpus);
+            }
+            for _ in 0..100 {
+                drop(loopback_connection());
+            }
+        });
+        pinned.join().unwrap();
+        assert!(!listener.drain(&mut Vec::new()));
+    }
+
+    // needs root and tracefs like the test above. each end is closed by this
+    // process, so both have an owner, and the changes the peer's packets and
+    // the timers make in softirq context, on whatever task they interrupt,
+    // never name one
+    #[test]
+    fn owner_listener_names_the_process_that_changed_the_state() {
+        let _serial = STATE_TRACEPOINT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(mut listener) = OwnerListener::open() else {
+            return;
+        };
+        let (_server, client, accepted, outbound) = loopback_connection();
+        drop(client);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(accepted);
+        let inbound = reversed(outbound);
+        let mut owners = Vec::new();
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            listener.drain(&mut owners);
+            if [outbound, inbound]
+                .iter()
+                .all(|flow| owners.iter().any(|owner| owner.key == *flow))
+            {
+                break;
+            }
+        }
+        let ours: Vec<_> = owners
+            .iter()
+            .filter(|owner| owner.key == outbound || owner.key == inbound)
+            .collect();
+        assert!(ours.iter().any(|owner| owner.key == outbound));
+        assert!(ours.iter().any(|owner| owner.key == inbound));
+        assert!(ours.iter().all(|owner| owner.pid == std::process::id()));
     }
 
     #[test]
     fn parses_tracepoint_fields_and_ipv4_flow() {
         let format = "\
+field:unsigned char common_flags; offset:2; size:1; signed:0;\n\
 field:__u16 sport; offset:24; size:2; signed:0;\n\
 field:__u16 dport; offset:26; size:2; signed:0;\n\
 field:__u16 family; offset:28; size:2; signed:0;\n\
@@ -756,6 +926,11 @@ field:__u8 daddr_v6[16]; offset:56; size:16; signed:0;";
         let flow = fields.flow(&raw).unwrap();
         assert_eq!(flow.local, (IpAddr::from([192, 0, 2, 3]), 40000));
         assert_eq!(flow.remote, (IpAddr::from([198, 51, 100, 8]), 443));
+        // interrupts disabled is still the process itself; softirq is not
+        raw[2] = 0x01;
+        assert_eq!(fields.in_interrupt(&raw), Some(false));
+        raw[2] = 0x11;
+        assert_eq!(fields.in_interrupt(&raw), Some(true));
     }
 
     #[test]

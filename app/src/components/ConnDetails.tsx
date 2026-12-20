@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
 import { invoke, openUrl } from "../lib/host";
 import { Icon } from "./Icon";
 import { engine, fetchEnrichment, type Annotation, type Conn } from "../lib/engine";
@@ -7,7 +7,21 @@ type CopyStatus = "copying" | "copied" | "failed";
 
 // the connection detail drawer: properties + tools for one connection, opened by
 // clicking a connection row. rules are handled in Protect, so this omits them.
-export function ConnDetails(props: { app: string; conn: Conn; onClose: () => void }) {
+export function ConnDetails(props: {
+  app: string;
+  conn: Conn;
+  onClose: () => void;
+  getReturnFocus?: () => HTMLElement | undefined;
+}) {
+  const headingId = createUniqueId();
+  let drawer: HTMLElement | undefined;
+  let closeButton: HTMLButtonElement | undefined;
+  const close = () => {
+    // This is a non-modal drawer. Preserve focus if the user moved elsewhere.
+    const restoreFocus = drawer?.contains(document.activeElement);
+    props.onClose();
+    if (restoreFocus) props.getReturnFocus?.()?.focus();
+  };
   const [rdns] = createResource(
     () => props.conn.remote.addr,
     // a failed lookup (engine offline, ipv6, command error) must not throw in
@@ -20,8 +34,9 @@ export function ConnDetails(props: { app: string; conn: Conn; onClose: () => voi
     fetchEnrichment([props.conn.remote.addr]);
   });
   onMount(() => {
+    closeButton?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") props.onClose();
+      if (e.key === "Escape") close();
     };
     window.addEventListener("keydown", onKey);
     onCleanup(() => window.removeEventListener("keydown", onKey));
@@ -110,14 +125,14 @@ export function ConnDetails(props: { app: string; conn: Conn; onClose: () => voi
   );
 
   return (
-    <aside class="details">
+    <aside ref={drawer} class="details" aria-labelledby={headingId}>
       <div class="details-head">
         <span class="dir">{props.conn.direction === "outbound" ? "↗" : "↘"}</span>
         <div class="titles">
-          <h3>{props.conn.direction === "outbound" ? "Outgoing" : "Incoming"} connection</h3>
+          <h3 id={headingId}>{props.conn.direction === "outbound" ? "Outgoing" : "Incoming"} connection</h3>
           <span class="sub">{props.app.split(/[\\/]/).pop()}</span>
         </div>
-        <button class="iconbtn" onClick={props.onClose} aria-label="close">
+        <button ref={closeButton} class="iconbtn" type="button" onClick={close} aria-label="Close connection details">
           <Icon name="x" />
         </button>
       </div>

@@ -49,7 +49,7 @@ export function Activity() {
   const [filter, setFilter] = persisted<Filter>("activity.filter", "all");
   const [openApps, setOpenApps] = createSignal<Set<string>>(new Set());
   const [openProcs, setOpenProcs] = createSignal<Set<number>>(new Set());
-  const [sel, setSel] = createSignal<{ app: string; conn: Conn } | null>(null);
+  const [sel, setSel] = createSignal<{ app: string; conn: Conn; trigger: HTMLTableRowElement } | null>(null);
   const [pendingRules, setPendingRules] = createSignal<Set<string>>(new Set());
   const [ruleError, setRuleError] = createSignal("");
 
@@ -338,7 +338,7 @@ export function Activity() {
                                   <td class="num">{bytes(proc().total.sent + proc().total.recv)}</td>
                                 </tr>
                                 <Show when={procOpen()}>
-                                  <ConnectionRows conns={proc().conns} onSelect={(conn) => setSel({ app: appPath, conn })} />
+                                  <ConnectionRows conns={proc().conns} onSelect={(conn, trigger) => setSel({ app: appPath, conn, trigger })} />
                                   <Show when={proc().conns.length === 0}>
                                     <tr class="conn-row"><td colSpan={8} class="conn-empty">no active connections</td></tr>
                                   </Show>
@@ -358,7 +358,14 @@ export function Activity() {
       </Show>
 
       <Show when={sel()} keyed>
-        {(s) => <ConnDetails app={s.app} conn={s.conn} onClose={() => setSel(null)} />}
+        {(s) => (
+          <ConnDetails
+            app={s.app}
+            conn={s.conn}
+            onClose={() => setSel(null)}
+            getReturnFocus={() => s.trigger.isConnected ? s.trigger : filterInput}
+          />
+        )}
       </Show>
     </section>
   );
@@ -367,7 +374,7 @@ export function Activity() {
 // A detailed tick replaces every connection object, even for idle sockets.
 // Reuse only rows whose identity and visible fields still match in place.
 // The drawer always opens the latest sample, not the retained display row.
-function ConnectionRows(props: { conns: Conn[]; onSelect: (conn: Conn) => void }) {
+function ConnectionRows(props: { conns: Conn[]; onSelect: (conn: Conn, trigger: HTMLTableRowElement) => void }) {
   const rows = createMemo<Conn[]>((previous) => {
     const next = props.conns;
     if (next.length !== previous.length) return next;
@@ -388,12 +395,12 @@ function ConnectionRows(props: { conns: Conn[]; onSelect: (conn: Conn) => void }
   }, []);
   return (
     <Key each={rows()} by={(c) => `${c.remote.protocol}:${c.remote.addr}:${c.remote.port}:${c.local_port}`}>
-      {(c, index) => <ConnRow c={c()} onSelect={() => props.onSelect(props.conns[index()])} />}
+      {(c, index) => <ConnRow c={c()} onSelect={(trigger) => props.onSelect(props.conns[index()], trigger)} />}
     </Key>
   );
 }
 
-function ConnRow(props: { c: Conn; onSelect: () => void }) {
+function ConnRow(props: { c: Conn; onSelect: (trigger: HTMLTableRowElement) => void }) {
   const c = () => props.c;
   // Protocol, address and both ports form the row key. The host can
   // still resolve or change while this row stays mounted.
@@ -409,11 +416,11 @@ function ConnRow(props: { c: Conn; onSelect: () => void }) {
       role="button"
       tabindex={0}
       aria-label={`Inspect connection ${address()}`}
-      onClick={props.onSelect}
+      onClick={(event) => props.onSelect(event.currentTarget)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          props.onSelect();
+          props.onSelect(event.currentTarget);
         }
       }}
     >

@@ -1,5 +1,5 @@
 import { invoke } from "./host";
-import { createSignal } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import { persisted } from "./persist";
 
 // user preferences that live only in the UI. anything the engine must enforce
@@ -24,6 +24,7 @@ interface HostPrefs {
   info_cards: InfoCards;
 }
 const [showNotifications, setNotificationsSignal] = createSignal(true);
+const [notificationChange, setNotificationChange] = createSignal<"loading" | "idle" | "saving" | "failed">("loading");
 const [infoCards, setInfoCardsSignal] = createSignal<InfoCards>(ALL_CARDS);
 const [trayGraph, setTrayGraphSignal] = createSignal(true);
 
@@ -36,10 +37,18 @@ const host = <T>(command: string, args?: Record<string, unknown>): Promise<T | u
   }
 };
 
-const setShowNotifications = (enabled: boolean): boolean => {
-  setNotificationsSignal(enabled);
-  void host("set_notifications_enabled", { enabled });
-  return enabled;
+const setShowNotifications = async (enabled: boolean) => {
+  if (notificationChange() === "loading" || notificationChange() === "saving" || enabled === showNotifications()) return;
+  setNotificationChange("saving");
+  try {
+    await invoke<void>("set_notifications_enabled", { enabled });
+    batch(() => {
+      setNotificationsSignal(enabled);
+      setNotificationChange("idle");
+    });
+  } catch {
+    setNotificationChange("failed");
+  }
 };
 const setInfoCards = (cards: InfoCards) => {
   setInfoCardsSignal(cards);
@@ -65,6 +74,7 @@ const legacy = (key: string): unknown => {
 
 void host<HostPrefs | null>("host_prefs").then((prefs) => {
   if (prefs === undefined) return;
+  let migrationWrite: Promise<unknown> | undefined;
   if (prefs) {
     setNotificationsSignal(prefs.notifications);
     setInfoCardsSignal({ ...ALL_CARDS, ...prefs.info_cards });
@@ -72,7 +82,10 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
   } else {
     // the host has saved nothing yet: carry over what an older version kept here
     const notifications = legacy("settings.notifications");
-    if (typeof notifications === "boolean") setShowNotifications(notifications);
+    if (typeof notifications === "boolean") {
+      setNotificationsSignal(notifications);
+      migrationWrite = host("set_notifications_enabled", { enabled: notifications });
+    }
     const cards = legacy("settings.infoCards");
     if (cards && typeof cards === "object") setInfoCards({ ...ALL_CARDS, ...(cards as Partial<InfoCards>) });
     const graph = legacy("settings.trayGraph");
@@ -83,7 +96,8 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
   } catch {
     /* storage unavailable */
   }
-});
+  return migrationWrite;
+}).finally(() => setNotificationChange("idle"));
 
 
 export {
@@ -91,6 +105,7 @@ export {
   setRateUnits,
   showNotifications,
   setShowNotifications,
+  notificationChange,
   infoCards,
   setInfoCard,
   trayGraph,

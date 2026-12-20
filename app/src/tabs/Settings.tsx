@@ -11,6 +11,7 @@ import {
   setRateUnits,
   setShowNotifications,
   showNotifications,
+  notificationChange,
   infoCards,
   setInfoCard,
   setTrayGraph,
@@ -49,6 +50,15 @@ type UpdateState =
   | { status: "available" | "installing" | "install-error"; version: string };
 
 export function Settings() {
+  const notificationsBusy = () => notificationChange() === "loading" || notificationChange() === "saving";
+  const notificationsMessage = () => {
+    switch (notificationChange()) {
+      case "loading": return "Loading Info cards setting…";
+      case "saving": return "Changing Info cards…";
+      case "failed": return "Could not confirm the Info cards change. Try again.";
+      default: return "";
+    }
+  };
   const [atLogin, setAtLogin] = createSignal(false);
   const [planErr, setPlanErr] = createSignal("");
   const planResetDay = () => quota.plan()?.limit.reset_day ?? 1;
@@ -275,15 +285,20 @@ export function Settings() {
           </div>
           <button
             class="rocker"
+            type="button"
             role="switch"
             aria-checked={showNotifications()}
             aria-label="Info cards"
-            onClick={() => setShowNotifications(!showNotifications())}
+            aria-disabled={notificationsBusy()}
+            onClick={() => void setShowNotifications(!showNotifications())}
           >
             <span class="knob" />
           </button>
         </div>
-        <Show when={showNotifications()}>
+        <div classList={{ "set-actions": !!notificationsMessage() }}>
+          <span class="set-msg" role="status">{notificationsMessage()}</span>
+        </div>
+        <Show when={notificationChange() !== "loading" && showNotifications()}>
           <For each={CARD_KINDS}>
             {(kind) => (
               <div class="set-row sub">

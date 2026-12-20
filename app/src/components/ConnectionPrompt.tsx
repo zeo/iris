@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
+import { Key } from "@solid-primitives/keyed";
 import { invoke, listen } from "../lib/host";
 import {
   type Alert,
@@ -28,6 +29,40 @@ type PromptCards = { decisions: Alert[]; info: InfoCard[]; error: string | null 
 
 function destination(remote: Extract<AlertKind, { kind: "new_app" }>["remote"]): string {
   return remote ? `${remote.addr}:${remote.port}` : "Network access";
+}
+
+function TimedInfoCard(props: { card: InfoCard; onDismiss: (id: number) => void }) {
+  const [hovered, setHovered] = createSignal(false);
+  const [focused, setFocused] = createSignal(false);
+  const dismiss = () => props.onDismiss(props.card.id);
+  createEffect(() => {
+    if (hovered() || focused()) return;
+    const timer = window.setTimeout(dismiss, INFO_TIMEOUT_MS);
+    onCleanup(() => window.clearTimeout(timer));
+  });
+  return (
+    <section
+      class="connection-prompt info"
+      role="status"
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocusIn={() => setFocused(true)}
+      onFocusOut={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          setFocused(false);
+        }
+      }}
+    >
+      <header>
+        <span class="prompt-mark"><Icon name="shield" /></span>
+        <span><b>{props.card.title}</b></span>
+        <button class="iconbtn" type="button" aria-label={`Dismiss ${props.card.title}`} onClick={dismiss}>
+          <Icon name="x" />
+        </button>
+      </header>
+      <p class="prompt-body">{props.card.body}</p>
+    </section>
+  );
 }
 
 export function ConnectionPrompt() {
@@ -88,16 +123,6 @@ export function ConnectionPrompt() {
     void invoke("set_prompt_hit_region", { rects }).catch(() => undefined);
   };
 
-  const timers = new Map<number, number>();
-  const holdTimeout = (id: number) => {
-    window.clearTimeout(timers.get(id));
-    timers.delete(id);
-  };
-  const armTimeout = (id: number) => {
-    holdTimeout(id);
-    timers.set(id, window.setTimeout(() => dismissInfo(id), INFO_TIMEOUT_MS));
-  };
-
   const hide = (id: number) => setHidden((current) => new Set(current).add(id));
   const unhide = (id: number) =>
     setHidden((current) => {
@@ -113,7 +138,6 @@ export function ConnectionPrompt() {
   };
 
   const dismissInfo = (id: number) => {
-    holdTimeout(id);
     setInfo((current) => current.filter((card) => card.id !== id));
     void invoke("dismiss_info_card", { id }).catch(() => undefined);
   };
@@ -147,17 +171,8 @@ export function ConnectionPrompt() {
       disposed = true;
       for (const unlisten of unlisteners) unlisten();
       window.removeEventListener("keydown", onKey);
-      for (const timer of timers.values()) window.clearTimeout(timer);
     });
     void refresh();
-  });
-
-  createEffect(() => {
-    const shownInfo = visibleInfo();
-    for (const id of timers.keys()) {
-      if (!shownInfo.some((card) => card.id === id)) holdTimeout(id);
-    }
-    for (const card of shownInfo) if (!timers.has(card.id)) armTimeout(card.id);
   });
 
   createEffect(() => {
@@ -200,27 +215,10 @@ export function ConnectionPrompt() {
 
   return (
     <main class="connection-prompt-stack" ref={stack}>
-      {/* index by slot: a refresh brings new objects, and keying on identity
-          would remount every card and replay its rise animation */}
-      <Index each={visibleInfo()}>
-        {(card) => (
-          <section
-            class="connection-prompt info"
-            role="status"
-            onPointerEnter={() => holdTimeout(card().id)}
-            onPointerLeave={() => armTimeout(card().id)}
-          >
-            <header>
-              <span class="prompt-mark"><Icon name="shield" /></span>
-              <span><b>{card().title}</b></span>
-              <button class="iconbtn" aria-label="dismiss" onClick={() => dismissInfo(card().id)}>
-                <Icon name="x" />
-              </button>
-            </header>
-            <p class="prompt-body">{card().body}</p>
-          </section>
-        )}
-      </Index>
+      {/* Keep focus and each timeout with the notice id across refreshes. */}
+      <Key each={visibleInfo()} by={(card) => card.id}>
+        {(card) => <TimedInfoCard card={card()} onDismiss={dismissInfo} />}
+      </Key>
       <Show when={loadError()}>
         {(message) => (
           <section class="connection-prompt info" role="alert">

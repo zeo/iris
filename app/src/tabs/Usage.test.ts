@@ -4,6 +4,7 @@ import { render } from "solid-js/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { engine } from "../lib/engine";
 import { invoke, revealItemInDir } from "../lib/host";
+import { GB, refreshQuotas } from "../lib/quota";
 import { Usage } from "./Usage";
 
 vi.mock("../lib/host", () => ({
@@ -27,6 +28,49 @@ afterEach(() => {
   localStorage.removeItem("usage.span");
   vi.restoreAllMocks();
   vi.resetAllMocks();
+});
+
+describe("Usage data plan", () => {
+  it("reports actual utilization without overflowing the meter", async () => {
+    let used = 1.5 * GB;
+    vi.spyOn(engine, "online").mockReturnValue(true);
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "list_quotas") return [{
+        app: null,
+        limit: { period: "month", bytes: 2 * GB, reset_day: 1 },
+        used,
+        period_start_ms: 0,
+        period_end_ms: 1,
+      }];
+      return [];
+    });
+    mount();
+    const card = () => root.querySelector(".quota");
+    const width = () => card()?.querySelector<HTMLElement>(".quota-bar span")?.style.width;
+    try {
+      await refreshQuotas();
+      expect(card()?.textContent).toContain("75% used");
+      expect(card()?.textContent).toContain("0.5 GB left");
+      expect(card()?.classList.contains("over")).toBe(false);
+      expect(width()).toBe("75%");
+
+      used = 2 * GB;
+      await refreshQuotas();
+      expect(card()?.textContent).toContain("100% used");
+      expect(card()?.classList.contains("over")).toBe(true);
+      expect(width()).toBe("100%");
+
+      used = 2.5 * GB;
+      await refreshQuotas();
+      expect(card()?.textContent).toContain("125% used");
+      expect(card()?.textContent).toContain("0.0 GB left");
+      expect(card()?.classList.contains("over")).toBe(true);
+      expect(width()).toBe("100%");
+    } finally {
+      vi.mocked(invoke).mockResolvedValue([]);
+      await refreshQuotas();
+    }
+  });
 });
 
 describe("Usage selection", () => {

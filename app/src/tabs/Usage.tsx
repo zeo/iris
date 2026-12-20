@@ -253,7 +253,7 @@ export function Usage() {
             <span class="quota-nums">{formatGb(plan().used)} <span class="of">of</span> {formatGb(plan().limit.bytes)}</span>
           </div>
           <div class="meter quota-bar">
-            <span style={{ width: `${quota.fraction() * 100}%` }} />
+            <span style={{ width: `${Math.min(quota.fraction(), 1) * 100}%` }} />
           </div>
           <div class="quota-foot">
             {Math.round(quota.fraction() * 100)}% used, {formatGb(quota.remaining())} left

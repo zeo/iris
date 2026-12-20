@@ -48,9 +48,10 @@ const plan = () => planQuota();
 export const quota = {
   plan,
   forApp: (path: string) => quotasByKey().get(pathKey(path)),
+  // Text reports actual utilization; only the visual meter caps its fill.
   fraction: () => {
     const p = plan();
-    return p ? Math.min(p.used / p.limit.bytes, 1) : 0;
+    return p && p.limit.bytes > 0 ? p.used / p.limit.bytes : 0;
   },
   remaining: () => {
     const p = plan();

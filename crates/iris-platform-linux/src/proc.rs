@@ -312,6 +312,11 @@ impl SocketOwners {
             .extend(self.holders.iter().map(|(inode, holder)| (*inode, holder.pid)));
         &self.owners
     }
+
+    /// see [`crate::monitor::release_spare`]
+    pub fn release_spare(&mut self) -> bool {
+        crate::monitor::release_spare(&mut self.owners)
+    }
 }
 
 /// index every socket inode currently held open to the pid that owns it, by

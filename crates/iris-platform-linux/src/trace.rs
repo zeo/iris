@@ -210,6 +210,7 @@ impl DatagramListener {
         }
         self.exec_paths
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(30));
+        crate::monitor::release_spare(&mut self.exec_paths);
 
         // a batch holds a sample per datagram, so each sender's path is
         // looked up once for the batch instead of once per datagram

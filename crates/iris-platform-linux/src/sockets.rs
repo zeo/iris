@@ -240,6 +240,11 @@ impl Sampler {
         Ok(out)
     }
 
+    /// see [`crate::monitor::release_spare`]
+    pub fn release_spare(&mut self) -> bool {
+        crate::monitor::release_spare(&mut self.known)
+    }
+
     fn remember(&mut self, sockets: &[SockInfo]) {
         self.known.clear();
         self.known.extend(

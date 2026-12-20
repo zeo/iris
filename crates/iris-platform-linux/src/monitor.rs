@@ -26,6 +26,7 @@ use crate::trace::{
 };
 use iris_core::{AdapterKind, Aggregator, Direction, Endpoint, Protocol};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -363,6 +364,74 @@ fn accounting_loop(
         }
         udp_event_was_active = event_accounted_udp;
         primed = true;
+
+        let shrunk = [
+            release_spare(&mut flow_owners),
+            release_spare(&mut tcp_owners),
+            release_spare(&mut pending_closed),
+            sampler.release_spare(),
+            socket_owners.release_spare(),
+        ];
+        if shrunk.contains(&true) {
+            return_free_heap();
+        }
+    }
+}
+
+/// a collection that keeps its high-water capacity until told otherwise
+pub(crate) trait Spare {
+    fn capacity(&self) -> usize;
+    fn len(&self) -> usize;
+    fn shrink_to(&mut self, capacity: usize);
+}
+
+impl<K: Eq + Hash, V> Spare for HashMap<K, V> {
+    fn capacity(&self) -> usize {
+        HashMap::capacity(self)
+    }
+    fn len(&self) -> usize {
+        HashMap::len(self)
+    }
+    fn shrink_to(&mut self, capacity: usize) {
+        HashMap::shrink_to(self, capacity);
+    }
+}
+
+impl<T> Spare for Vec<T> {
+    fn capacity(&self) -> usize {
+        Vec::capacity(self)
+    }
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn shrink_to(&mut self, capacity: usize) {
+        Vec::shrink_to(self, capacity);
+    }
+}
+
+/// shrinks a collection a burst of connections grew once it holds under a
+/// quarter of its room, to twice what it holds, so a steady load keeps its
+/// size and only the tail of a burst shrinks it, a few times at most. true
+/// when it shrank
+pub(crate) fn release_spare(collection: &mut impl Spare) -> bool {
+    const KEEP: usize = 256;
+    let (capacity, len) = (collection.capacity(), collection.len());
+    if capacity <= KEEP || capacity / 4 <= len {
+        return false;
+    }
+    collection.shrink_to(len * 2);
+    true
+}
+
+/// hands the heap pages freed since the last call back to the kernel. glibc
+/// returns only free memory at the top of the heap on its own, so after a
+/// burst the pages under its last live block stay resident
+fn return_free_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim takes no pointers and only releases free pages
+    // under the allocator's own lock
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -1286,5 +1355,24 @@ mod tests {
 
         // none of the malformed inputs should have recorded anything
         assert!(dns::lookup(&map, &IpAddr::from([1, 2, 3, 4])).is_none());
+    }
+
+    #[test]
+    fn spare_room_goes_only_once_a_burst_has_drained() {
+        let mut owners: HashMap<u32, u64> = (0..10_000).map(|pid| (pid, 0)).collect();
+        let burst = owners.capacity();
+        assert!(!release_spare(&mut owners));
+
+        owners.retain(|pid, _| *pid < 5_000);
+        assert!(!release_spare(&mut owners), "a third full is still in use");
+
+        owners.retain(|pid, _| *pid < 100);
+        assert!(release_spare(&mut owners));
+        assert!(owners.capacity() >= 200 && owners.capacity() < burst / 16);
+        assert_eq!(owners.len(), 100);
+        assert!(!release_spare(&mut owners), "a second pass changes nothing");
+
+        let mut few: Vec<u8> = Vec::with_capacity(200);
+        assert!(!release_spare(&mut few));
     }
 }

@@ -194,7 +194,7 @@ export function initEngine() {
       setHealth(null);
       setTick(null);
       quietRun = 0;
-      setRing([]);
+      if (untrack(ring).length) setRing([]);
       setCaptureDegraded(false);
       // the reconnect's first tick must land immediately, not wait out a stale
       // cadence window measured against the pre-outage stamp

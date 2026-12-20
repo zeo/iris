@@ -28,6 +28,8 @@ const [notificationChange, setNotificationChange] = createSignal<"loading" | "id
 const [infoCards, setInfoCardsSignal] = createSignal<InfoCards>(ALL_CARDS);
 const [infoCardChange, setInfoCardChange] = createSignal<{ kind: InfoKind; status: "saving" | "failed" }>();
 const [trayGraph, setTrayGraphSignal] = createSignal(true);
+const [trayGraphChange, setTrayGraphChange] = createSignal<"loading" | "idle" | "saving" | "failed">("loading");
+const trayGraphBusy = () => trayGraphChange() === "loading" || trayGraphChange() === "saving";
 
 const host = <T>(command: string, args?: Record<string, unknown>): Promise<T | undefined> => {
   try {
@@ -69,10 +71,21 @@ const setInfoCard = async (kind: InfoKind, enabled: boolean) => {
     setInfoCardChange({ kind, status: "failed" });
   }
 };
-const setTrayGraph = (enabled: boolean): boolean => {
-  setTrayGraphSignal(enabled);
-  void host("set_tray_graph", { enabled });
-  return enabled;
+const writeTrayGraph = async (enabled: boolean) => {
+  setTrayGraphChange("saving");
+  try {
+    await invoke<void>("set_tray_graph", { enabled });
+    batch(() => {
+      setTrayGraphSignal(enabled);
+      setTrayGraphChange("idle");
+    });
+  } catch {
+    setTrayGraphChange("failed");
+  }
+};
+const setTrayGraph = (enabled: boolean) => {
+  if (trayGraphBusy() || enabled === trayGraph()) return;
+  return writeTrayGraph(enabled);
 };
 
 // before 0.2.0 these lived only in this webview's storage
@@ -107,7 +120,7 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
       migrationWrites.push(host("set_info_cards", { cards: merged }));
     }
     const graph = legacy("settings.trayGraph");
-    if (typeof graph === "boolean") setTrayGraph(graph);
+    if (typeof graph === "boolean") void writeTrayGraph(graph);
   }
   try {
     for (const key of LEGACY_KEYS) localStorage.removeItem(key);
@@ -115,7 +128,10 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
     /* storage unavailable */
   }
   return Promise.all(migrationWrites);
-}).finally(() => setNotificationChange("idle"));
+}).finally(() => {
+  setNotificationChange("idle");
+  if (trayGraphChange() === "loading") setTrayGraphChange("idle");
+});
 
 
 export {
@@ -128,5 +144,7 @@ export {
   infoCardChange,
   setInfoCard,
   trayGraph,
+  trayGraphBusy,
+  trayGraphChange,
   setTrayGraph,
 };

@@ -17,6 +17,8 @@ import {
   setInfoCard,
   setTrayGraph,
   trayGraph,
+  trayGraphBusy,
+  trayGraphChange,
   type InfoKind,
   type RateUnits,
 } from "../lib/settings";
@@ -57,6 +59,14 @@ export function Settings() {
       case "loading": return "Loading Info cards setting…";
       case "saving": return "Changing Info cards…";
       case "failed": return "Could not confirm the Info cards change. Try again.";
+      default: return "";
+    }
+  };
+  const trayGraphMessage = () => {
+    switch (trayGraphChange()) {
+      case "loading": return "Loading the live tray graph setting…";
+      case "saving": return "Changing the live tray graph…";
+      case "failed": return "Could not confirm the live tray graph change. Try again.";
       default: return "";
     }
   };
@@ -340,13 +350,18 @@ export function Settings() {
           </div>
           <button
             class="rocker"
+            type="button"
             role="switch"
             aria-checked={trayGraph()}
             aria-label="Live graph in the tray"
-            onClick={() => setTrayGraph(!trayGraph())}
+            aria-disabled={trayGraphBusy()}
+            onClick={() => void setTrayGraph(!trayGraph())}
           >
             <span class="knob" />
           </button>
+        </div>
+        <div classList={{ "set-actions": !!trayGraphMessage() }}>
+          <span class="set-msg" role="status">{trayGraphMessage()}</span>
         </div>
       </div>
 

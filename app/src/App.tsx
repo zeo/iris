@@ -1,4 +1,5 @@
-import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { Key } from "@solid-primitives/keyed";
 import { invoke } from "./lib/host";
 import { Titlebar } from "./components/Titlebar";
 import { Icon } from "./components/Icon";
@@ -17,12 +18,11 @@ import { Settings } from "./tabs/Settings";
 import { PanelView } from "./components/PanelView";
 import { panelPlugins, refreshPlugins } from "./lib/plugins";
 
-interface Tab {
+type Tab = {
   id: string;
   label: string;
   icon: string;
-  view: () => JSX.Element;
-}
+} & ({ view: () => JSX.Element } | { pluginId: string });
 
 const TABS: Tab[] = [
   { id: "protect", label: "Protect", icon: "shield", view: Protect },
@@ -43,17 +43,32 @@ export function App() {
 
   // enabled plugins with a panel grant appear as their own tabs, between the
   // built-ins and Settings
-  const allTabs = (): Tab[] => {
+  const allTabs = createMemo((): Tab[] => {
     const dynamic: Tab[] = panelPlugins().map((p) => ({
       id: `panel:${p.id}`,
       label: p.name,
       icon: "plug",
-      view: () => <PanelView id={p.id} name={p.name} />,
+      pluginId: p.id,
     }));
     const base = TABS.slice(0, -1);
     return [...base, ...dynamic, TABS[TABS.length - 1]];
+  });
+  const current = createMemo(() => allTabs().find((t) => t.id === tab()) ?? TABS[0]);
+  createEffect(() => {
+    // Don't jump back if an unavailable plugin publishes its panel again.
+    const id = current().id;
+    if (tab() !== id) setTab(id);
+  });
+  const restoreRemovedTabFocus = (id: string, node: HTMLElement) => {
+    if (!node.contains(document.activeElement) || allTabs().some((t) => t.id === id)) return;
+    // Wait until the tab and panel have been removed. Keep any focus that
+    // moved elsewhere before the browser applied its body fallback.
+    queueMicrotask(() => {
+      if (document.activeElement === document.body) {
+        document.getElementById(tabId(current().id))?.focus();
+      }
+    });
   };
-  const current = () => allTabs().find((t) => t.id === tab()) ?? TABS[0];
   const moveTabFocus = (event: KeyboardEvent, id: string) => {
     const tabs = allTabs();
     const index = tabs.findIndex((t) => t.id === id);
@@ -175,27 +190,34 @@ export function App() {
       />
 
       <nav class="bar tabs" role="tablist" aria-label="sections" aria-orientation="horizontal">
-        <For each={allTabs()}>
-          {(t) => (
-            <button
-              id={tabId(t.id)}
-              class="tab"
-              classList={{ on: tab() === t.id }}
-              role="tab"
-              aria-selected={tab() === t.id}
-              aria-controls={panelId(t.id)}
-              tabindex={tab() === t.id ? 0 : -1}
-              onClick={() => setTab(t.id)}
-              onKeyDown={(event) => moveTabFocus(event, t.id)}
-            >
-              <Icon name={t.icon} class="ti" />
-              {t.label}
-              <Show when={t.id === "alerts" && unackedCount() > 0}>
-                <span class="badge">{unackedCount()}</span>
-              </Show>
-            </button>
-          )}
-        </For>
+        <Key each={allTabs()} by="id">
+          {(t) => {
+            const id = t().id;
+            let button!: HTMLButtonElement;
+            const selected = () => current().id === id;
+            onCleanup(() => restoreRemovedTabFocus(id, button));
+            return (
+              <button
+                ref={button}
+                id={tabId(id)}
+                class="tab"
+                classList={{ on: selected() }}
+                role="tab"
+                aria-selected={selected()}
+                aria-controls={panelId(id)}
+                tabindex={selected() ? 0 : -1}
+                onClick={() => setTab(id)}
+                onKeyDown={(event) => moveTabFocus(event, id)}
+              >
+                <Icon name={t().icon} class="ti" />
+                {t().label}
+                <Show when={id === "alerts" && unackedCount() > 0}>
+                  <span class="badge">{unackedCount()}</span>
+                </Show>
+              </button>
+            );
+          }}
+        </Key>
       </nav>
 
       <Show when={offerInstall()}>
@@ -241,18 +263,24 @@ export function App() {
       </Show>
 
       <main class="content">
-        <Show when={current()} keyed>
-          {(t) => (
-            <div
-              id={panelId(t.id)}
-              class="view"
-              role="tabpanel"
-              aria-labelledby={tabId(t.id)}
-              tabindex={0}
-            >
-              <t.view />
-            </div>
-          )}
+        <Show when={current().id} keyed>
+          {(id) => {
+            const t = current();
+            let panel!: HTMLDivElement;
+            onCleanup(() => restoreRemovedTabFocus(id, panel));
+            return (
+              <div
+                ref={panel}
+                id={panelId(id)}
+                class="view"
+                role="tabpanel"
+                aria-labelledby={tabId(id)}
+                tabindex={0}
+              >
+                {"view" in t ? <t.view /> : <PanelView id={t.pluginId} name={current().label} />}
+              </div>
+            );
+          }}
         </Show>
       </main>
 

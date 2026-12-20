@@ -9,6 +9,7 @@ import { fileName } from "../lib/path";
 
 const RANGES = ["5m", "1h", "24h", "7d"] as const;
 type GraphRange = (typeof RANGES)[number];
+type Consumer = { app: string; name: string; dn: number; up: number; total: number };
 const NO_CONSUMERS = [] as const;
 
 // One pair of byte totals per occupied time bucket, oldest first.
@@ -71,7 +72,7 @@ export function Graph() {
   );
   const peak = createMemo(() => samples().reduce((m, s) => Math.max(m, s.sent, s.recv), 0));
 
-  const top = createMemo(() => {
+  const top = createMemo<readonly Consumer[]>(() => {
     const limit = 6;
     const ranked: AppSample[] = [];
     // Only the six visible rows need labels. Insert after equal rates to
@@ -97,6 +98,12 @@ export function Graph() {
       up: a.rate_sent,
       total: a.rate_recv + a.rate_sent,
     }));
+  }, NO_CONSUMERS, {
+    // Background rates can change without altering any displayed consumer.
+    equals: (a, b) => a.length === b.length && a.every((row, i) => {
+      const next = b[i];
+      return row.app === next.app && row.name === next.name && row.dn === next.dn && row.up === next.up;
+    }),
   });
   const topPeak = () => Math.max(1, top()[0]?.total ?? 0);
 

@@ -296,3 +296,56 @@ it("skips repeated idle ranks, peak and tile text without hiding adapter or traf
     vi.restoreAllMocks();
   }
 });
+
+it("keeps unchanged top-consumer bindings quiet when background app rates change", () => {
+  const app = (path: string, down: number, up: number, name: string | null = null): AppSample => ({
+    app: path, name, online: true, connections: 1, total: { sent: 0, recv: 0 },
+    rate_recv: down, rate_sent: up, hosts: [], processes: [],
+  });
+  const leaders = [
+    app("/first", 90, 10), app("/second", 65, 5), app("/third", 48, 2),
+    app("/fourth", 37, 3), app("/fifth", 24, 6), app("/sixth", 15, 5),
+  ];
+  const [apps, updateApps] = createSignal([...leaders, app("/background", 2, 1)]);
+  vi.spyOn(engine, "apps").mockImplementation(apps);
+  vi.spyOn(engine, "ring").mockReturnValue([]);
+  vi.spyOn(engine, "adapters").mockReturnValue([]);
+  const rate = vi.spyOn(format, "rate");
+  const host = document.createElement("div");
+  const dispose = render(Graph, host);
+  const rows = () => Array.from(host.querySelectorAll(".top-row"));
+  const names = () => rows().map((row) => row.querySelector(".name")?.textContent);
+  const bar = (row: Element) => row.querySelector<HTMLElement>(".meter span")?.style.width;
+  try {
+    const original = rows();
+    const first = original[0];
+    const second = original[1];
+    rate.mockClear();
+    for (let i = 0; i < 30; i++) {
+      updateApps([...leaders.map((row) => ({ ...row })), app("/background", i % 8, 1)]);
+    }
+    expect(rate).not.toHaveBeenCalled();
+    expect(rows()).toEqual(original);
+    expect(names()).toEqual(["first", "second", "third", "fourth", "fifth", "sixth"]);
+
+    const faster = app("/first", 180, 20, "Renamed");
+    updateApps([faster, ...leaders.slice(1)]);
+    expect(rate).toHaveBeenCalledWith(180);
+    expect(rate).toHaveBeenCalledWith(20);
+    expect(rows()[0]).toBe(first);
+    expect(names()[0]).toBe("Renamed");
+    expect(second.querySelector(".dn")?.textContent).toContain("65 B/s");
+    expect(bar(second)).toBe("35%");
+
+    updateApps([faster, ...leaders.slice(1), app("/background", 240, 10)]);
+    expect(rows()[0]).toBe(first);
+    expect(names()).toEqual(["background", "Renamed", "second", "third", "fourth", "fifth"]);
+    expect(bar(second)).toBe("80%");
+    updateApps([app("/background", 0, 0)]);
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector(".top-apps .picker-empty")?.textContent).toBe("no traffic right now");
+  } finally {
+    dispose();
+    vi.restoreAllMocks();
+  }
+});

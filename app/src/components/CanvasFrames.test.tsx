@@ -16,9 +16,11 @@ function fixture(size: number) {
   let resize: () => void = () => {};
   const frames = new Map<number, FrameRequestCallback>();
   const draw = vi.fn();
+  const lineTo = vi.fn();
+  const moveTo = vi.fn();
   const disconnect = vi.fn();
   const gradient = { addColorStop() {} };
-  const context = new Proxy({ clearRect: draw, createLinearGradient: () => gradient }, {
+  const context = new Proxy({ clearRect: draw, lineTo, moveTo, createLinearGradient: () => gradient }, {
     get: (target, key) => Reflect.get(target, key) ?? (() => {}),
   });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
@@ -44,7 +46,7 @@ function fixture(size: number) {
     hidden = !visible;
     document.dispatchEvent(new Event("visibilitychange"));
   };
-  return { frames, draw, flush, show, disconnect, layout: (n: number) => { size = n; resize(); } };
+  return { frames, draw, lineTo, moveTo, flush, show, disconnect, layout: (n: number) => { size = n; resize(); } };
 }
 
 it("cancels a pending graph frame and paints the latest state on return", () => {
@@ -320,6 +322,27 @@ it("reuses unchanged bitmaps during a vertical drag but honors concurrent invali
     drag(2);
     drag(2);
     drag(0);
+  } finally {
+    dispose();
+  }
+});
+
+it("aligns live points and their fill to elapsed time, including a partial quiet window", () => {
+  const ui = fixture(100);
+  const pts = [{ sent: 0, recv: 0 }, { sent: 0, recv: 0 }, { sent: 0, recv: 0 }];
+  const [data, setData] = createSignal(pts);
+  let positions = [0.25, 0.9, 1];
+  const dispose = render(() => <BandwidthGraph data={data} fractionAt={(i) => positions[i]} />, document.createElement("div"));
+  try {
+    ui.flush();
+    expect(ui.moveTo).toHaveBeenCalledWith(25, 100);
+    expect(ui.lineTo).toHaveBeenCalledWith(90, 99);
+    positions = [0.1, 0.75, 1];
+    ui.moveTo.mockClear();
+    setData([...pts]);
+    ui.flush();
+    expect(ui.moveTo).toHaveBeenCalledWith(10, 100);
+    expect(ui.lineTo).toHaveBeenCalledWith(75, 99);
   } finally {
     dispose();
   }

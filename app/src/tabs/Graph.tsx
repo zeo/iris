@@ -128,7 +128,7 @@ export function Graph() {
         </div>
       </div>
 
-      <BandwidthGraph height={300} data={series} />
+      <BandwidthGraph height={300} data={series} fractionAt={range() === "5m" ? engine.liveFraction : undefined} />
 
       <div class="scope-foot">
         <span class="label">window</span>

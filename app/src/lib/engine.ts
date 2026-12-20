@@ -95,9 +95,21 @@ function endpointIp(t: EnrichTarget): string | null {
   return "Endpoint" in t ? t.Endpoint : null;
 }
 
-// how many live samples the in-memory ring keeps for the graph and sparkline
-// (300 == five minutes at one tick per second). longer ranges come from history.
+// Bound both the age and the number of samples. The native feed can slow
+// down to one tick every four seconds while Graph is not selected.
 const RING = 300;
+const WINDOW_MS = 5 * 60_000;
+// Parallel circular buffer: preserve the shared quiet sample and avoid
+// allocating a timestamped object for every quiet tick.
+const ringStamps = new Float64Array(RING);
+let oldest = 0;
+
+// Fraction of the five-minute axis occupied by this sample. Only the live
+// Graph uses this axis; historical buckets and plugin sparklines are unchanged.
+function liveFraction(index: number) {
+  const at = ringStamps[(oldest + index) % RING];
+  return 1 - ((lastRingAtMs ?? at) - at) / WINDOW_MS;
+}
 
 const [online, setOnline] = createSignal(false);
 const [version, setVersion] = createSignal<string | null>(null);
@@ -133,7 +145,7 @@ function refreshHealth() {
 let started = false;
 let tickCadenceMs = 1000;
 let lastVisibleTick = 0;
-let lastRingAtMs = 0;
+let lastRingAtMs: number | undefined;
 const [activityExpanded, setActivityExpandedSignal] = createSignal(false);
 
 export { activityExpanded };
@@ -199,7 +211,8 @@ export function initEngine() {
       // the reconnect's first tick must land immediately, not wait out a stale
       // cadence window measured against the pre-outage stamp
       lastVisibleTick = 0;
-      lastRingAtMs = 0;
+      lastRingAtMs = undefined;
+      oldest = 0;
     }
   });
 
@@ -215,14 +228,21 @@ export function initEngine() {
         lastVisibleTick = t.at_ms;
       }
       if (t.at_ms !== lastRingAtMs) {
+        const rollback = lastRingAtMs !== undefined && t.at_ms < lastRingAtMs;
         lastRingAtMs = t.at_ms;
         const sample = t.total_rate_sent === 0 && t.total_rate_recv === 0
           ? QUIET : { sent: t.total_rate_sent, recv: t.total_rate_recv };
         setRing((r) => {
-          if (sample === QUIET && quietRun === RING) return r;
-          quietRun = sample === QUIET ? quietRun + 1 : 0;
-          if (r.length < RING) return [...r, sample];
-          const next = r.slice(1);
+          let keep = rollback ? 0 : r.length;
+          while (keep && (keep === RING || t.at_ms - ringStamps[oldest] >= WINDOW_MS)) {
+            oldest = (oldest + 1) % RING;
+            keep--;
+          }
+          ringStamps[(oldest + keep) % RING] = t.at_ms;
+          if (sample === QUIET && quietRun === r.length && r.length === keep + 1) return r;
+          quietRun = sample === QUIET ? Math.min(quietRun, keep) + 1 : 0;
+          if (keep === r.length) return [...r, sample];
+          const next = r.slice(r.length - keep);
           next.push(sample);
           return next;
         });
@@ -286,6 +306,7 @@ export const engine = {
   mismatch,
   tick,
   ring,
+  liveFraction,
   enrichment,
   captureDegraded,
   health,

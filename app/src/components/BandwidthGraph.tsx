@@ -12,6 +12,8 @@ export interface Sample {
 export function BandwidthGraph(props: {
   /** ring of recent samples, newest last; empty => idle */
   data?: () => Sample[];
+  /** Position on a time-based x-axis, from 0 to 1. Defaults to even spacing. */
+  fractionAt?: (index: number) => number;
   /** height in px */
   height?: number;
 }) {
@@ -21,12 +23,18 @@ export function BandwidthGraph(props: {
     const ctx = canvas.getContext("2d")!;
     const unchanged = skipQuietFrame(canvas);
     let paintedTheme: string | undefined;
+    let previousStart = 0;
     const request = canvasFrames(canvas, (force) => {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
       const samples = props.data?.() ?? [];
-      if (unchanged(samples, w, h, dpr, force)) return;
+      const fractionAt = props.fractionAt;
+      const start = samples.length > 1 && fractionAt ? fractionAt(0) : 0;
+      // Even a flat line changes if its oldest point moves on the time axis.
+      const extentChanged = previousStart !== start;
+      previousStart = start;
+      if (unchanged(samples, w, h, dpr, force || extentChanged)) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
@@ -103,12 +111,12 @@ export function BandwidthGraph(props: {
       for (let i = 0; i < n; i++) {
         peak = Math.max(peak, samples[i].sent, samples[i].recv);
       }
-      const x = (i: number) => (i / (n - 1)) * w;
+      const x = (i: number) => (fractionAt ? fractionAt(i) : i / (n - 1)) * w;
       const y = (v: number) => h - (v / peak) * (h - 4) - 1;
 
       // received, steel area
       ctx.beginPath();
-      ctx.moveTo(0, h);
+      ctx.moveTo(start * w, h);
       samples.forEach((s, i) => ctx.lineTo(x(i), y(s.recv)));
       ctx.lineTo(w, h);
       ctx.closePath();

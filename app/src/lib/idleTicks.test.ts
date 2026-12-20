@@ -152,3 +152,30 @@ it("clears the ring once during an outage and wakes again on the first new sampl
     mock.offline!();
   }
 });
+
+it("uses elapsed time for five-minute retention and graph positions, not tick count", () => {
+  initEngine();
+  mock.offline!();
+  const push = (at_ms: number, recv = 0) => mock.tick!({ payload: {
+    apps: [], adapters: [], at_ms, mode: "ask", total_rate_sent: 0, total_rate_recv: recv,
+  } });
+  try {
+    for (let second = 0; second <= 1_200; second += 4) push(second * 1000, second === 8 ? 99 : 0);
+    expect(engine.ring()).toHaveLength(75);
+    expect(engine.ring().every((sample) => sample.recv === 0)).toBe(true);
+    push(1_201_000, 42);
+    expect(engine.ring()).toHaveLength(76);
+    expect(engine.liveFraction(0)).toBe(1 - 297_000 / 300_000);
+    expect(engine.liveFraction(74)).toBe(1 - 1_000 / 300_000);
+    expect(engine.liveFraction(75)).toBe(1);
+    push(1_201_000, 55); // same-stamp detail replay
+    expect(engine.ring()[75].recv).toBe(42);
+    push(1_501_000, 9); // exact half-open boundary and a dormant window
+    expect(engine.ring()).toEqual([{ sent: 0, recv: 9 }]);
+    push(20_000, 7); // clock correction starts a new timeline
+    expect(engine.ring()).toEqual([{ sent: 0, recv: 7 }]);
+    expect(engine.liveFraction(0)).toBe(1);
+  } finally {
+    mock.offline!();
+  }
+});

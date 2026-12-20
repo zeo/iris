@@ -3,6 +3,8 @@ import { invoke, openUrl } from "../lib/host";
 import { Icon } from "./Icon";
 import { engine, fetchEnrichment, type Annotation, type Conn } from "../lib/engine";
 
+type CopyStatus = "copying" | "copied" | "failed";
+
 // the connection detail drawer: properties + tools for one connection, opened by
 // clicking a connection row. rules are handled in Protect, so this omits them.
 export function ConnDetails(props: { app: string; conn: Conn; onClose: () => void }) {
@@ -48,7 +50,36 @@ export function ConnDetails(props: { app: string; conn: Conn; onClose: () => voi
   const [killed, setKilled] = createSignal(false);
   const [killErr, setKillErr] = createSignal("");
   const remote = () => `${props.conn.remote.addr}:${props.conn.remote.port}`;
-  const copy = () => navigator.clipboard?.writeText(remote()).catch(() => {});
+  const [copyResult, setCopyResult] = createSignal<{ address: string; status: CopyStatus }>();
+  const copyStatus = () => {
+    const result = copyResult();
+    if (result?.address === remote()) return result.status;
+  };
+  const copyMessage = () => {
+    switch (copyStatus()) {
+      case "copying": return "Copying address…";
+      case "copied": return "Address copied.";
+      case "failed": return "Could not copy the address. Select it below to copy it manually.";
+      default: return "";
+    }
+  };
+  const copy = async () => {
+    if (copyStatus() === "copying") return;
+    const address = remote();
+    const pending = { address, status: "copying" } as const;
+    setCopyResult(pending);
+    let status: CopyStatus = "failed";
+    try {
+      const clipboard = navigator.clipboard;
+      if (clipboard?.writeText) {
+        await clipboard.writeText(address);
+        status = "copied";
+      }
+    } catch {
+      // The address stays available for manual copying when access is denied.
+    }
+    if (copyResult() === pending) setCopyResult({ address, status });
+  };
   const whois = () =>
     openUrl(`https://who.is/whois-ip/ip-address/${encodeURIComponent(props.conn.remote.addr)}`);
   const virustotal = () =>
@@ -123,13 +154,19 @@ export function ConnDetails(props: { app: string; conn: Conn; onClose: () => voi
       <div class="tools">
         <div class="plabel">Tools</div>
         <div class="tool-row">
-          <button class="btn" onClick={copy}>Copy address</button>
+          <button class="btn" type="button" aria-disabled={copyStatus() === "copying"} onClick={copy}>Copy address</button>
           <button class="btn" onClick={whois}>Whois</button>
           <button class="btn" onClick={virustotal}>VirusTotal</button>
           <button class="btn" data-variant="danger" onClick={kill} disabled={killed()}>
             <Icon name="power" /> {killed() ? "Killed" : "Kill connection"}
           </button>
         </div>
+        <div classList={{ "tool-note": !!copyStatus() }} role="status">{copyMessage()}</div>
+        <Show when={copyStatus() === "failed"}>
+          <label class="field copy-address-field">
+            <input aria-label="Address to copy" readOnly value={remote()} />
+          </label>
+        </Show>
         <Show when={killErr()}>
           <div class="tool-err">{killErr()}</div>
         </Show>

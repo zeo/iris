@@ -1502,6 +1502,15 @@ html {
   font-size: var(--fz-sm);
   color: var(--muted);
 }
+.copy-address-field {
+  display: flex;
+  margin-top: var(--s2);
+}
+.copy-address-field input {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--mono);
+}
 .usage-export-path {
   display: block;
   overflow-wrap: anywhere;

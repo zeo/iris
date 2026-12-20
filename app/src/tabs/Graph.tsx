@@ -66,6 +66,12 @@ export function Graph() {
     if (result?.range === selected) return result;
   });
   const series = (): Sample[] => range() === "5m" ? engine.ring() : selectedHistory()?.samples ?? NO_SAMPLES;
+  const singleInterval = () => {
+    const historySamples = selectedHistory()?.samples;
+    // History supplies rates but no timestamp for an isolated bucket. Show
+    // its readings without choosing an arbitrary position on the x-axis.
+    if (historySamples?.length === 1) return historySamples[0];
+  };
   const historyStatus = () => {
     if (range() === "5m") return "";
     const result = selectedHistory();
@@ -149,7 +155,16 @@ export function Graph() {
 
       <div class="graph-scope">
         <BandwidthGraph height={300} data={series} fractionAt={range() === "5m" ? engine.liveFraction : undefined} />
-        <div class="graph-history-status" role="status">{historyStatus()}</div>
+        <div class="graph-history-status" role="status">
+          <Show when={singleInterval()} fallback={historyStatus()}>
+            {(interval) => (
+              <div class="graph-single-interval">
+                <strong>One recorded interval</strong>
+                <span>Received: {rate(interval().recv)} · Sent: {rate(interval().sent)}</span>
+              </div>
+            )}
+          </Show>
+        </div>
       </div>
 
       <div class="scope-foot">

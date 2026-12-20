@@ -190,6 +190,45 @@ it("distinguishes loading, empty and unavailable history without labeling the li
   }
 });
 
+it("shows both measured rates for a single historical interval, never for a live sample", async () => {
+  const day = Promise.withResolvers<[number, number][]>();
+  const live = [{ sent: 18, recv: 24 }];
+  vi.spyOn(engine, "ring").mockReturnValue(live);
+  mock.history.mockReset().mockResolvedValueOnce([[120, 360]]).mockReturnValueOnce(day.promise);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(Graph, host);
+  const status = () => host.querySelector('[role="status"]')?.textContent ?? "";
+  const buttons = host.querySelectorAll<HTMLButtonElement>(".seg button");
+  try {
+    expect(series()).toBe(live);
+    expect(status()).toBe("");
+    buttons[1].click();
+    await vi.waitFor(() => expect(status()).toContain("One recorded interval"));
+    expect(status()).toContain("Received: 6 B/s");
+    expect(status()).toContain("Sent: 2 B/s");
+    expect(series()).toEqual([{ sent: 2, recv: 6 }]);
+
+    buttons[2].click();
+    expect(status()).toBe("Loading bandwidth history…");
+    day.resolve([[0, 0]]);
+    await vi.waitFor(() => expect(status()).toContain("One recorded interval"));
+    expect(status()).toContain("Received: 0 B/s");
+    expect(status()).toContain("Sent: 0 B/s");
+
+    buttons[0].click();
+    expect(series()).toBe(live);
+    expect(status()).toBe("");
+    expect(mock.history).toHaveBeenCalledTimes(2);
+  } finally {
+    day.resolve([]);
+    dispose();
+    host.remove();
+    mock.history.mockReset();
+    vi.restoreAllMocks();
+  }
+});
+
 it("never displays a previous history window or peak under a newly selected range", async () => {
   const day = Promise.withResolvers<[number, number][]>();
   const back = Promise.withResolvers<[number, number][]>();

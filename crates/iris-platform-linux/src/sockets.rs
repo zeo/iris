@@ -20,12 +20,16 @@ const INET_DIAG_INFO: u16 = 2;
 const INET_DIAG_PROTOCOL: u16 = 10;
 const EXT_INFO_BIT: u8 = 1 << (INET_DIAG_INFO - 1);
 
-// tcp states we care about: everything an active or closing connection passes
-// through, but never LISTEN, which is a bound server socket with no peer
 const TCP_ESTABLISHED: u32 = 1;
+const TCP_TIME_WAIT: u32 = 6;
 const TCP_LISTEN: u32 = 10;
 // all-states mask for UDP, whose "state" is not meaningful
 const STATES_ALL: u32 = 0xFFFF_FFFF;
+// a TIME_WAIT socket is what the kernel keeps of a closed connection for a
+// minute: no inode, no owner, no byte counters. under churn it outnumbers the
+// live sockets many times over, and its inode of 0 could hide a live socket
+// that reuses its local port from attribution
+const TCP_STATES: u32 = STATES_ALL & !(1 << TCP_TIME_WAIT);
 
 /// one socket as reported by sock_diag
 #[derive(Clone)]
@@ -63,7 +67,7 @@ pub fn dump() -> Vec<SockInfo> {
 
 /// dump sockets used to attribute a queued packet, including TCP listeners
 pub fn dump_for_attribution() -> Vec<SockInfo> {
-    dump_with_tcp_states(STATES_ALL)
+    dump_with_tcp_states(TCP_STATES)
 }
 
 fn dump_with_tcp_states(tcp_state_mask: u32) -> Vec<SockInfo> {
@@ -122,9 +126,10 @@ fn dump_tcp_on(sock: &NlSocket, states: u32, out: &mut Vec<SockInfo>) -> std::io
     Ok(())
 }
 
-// every state bit set except LISTEN
+// the states an active or closing connection passes through, never LISTEN,
+// which is a bound server socket with no peer
 fn tcp_states() -> u32 {
-    STATES_ALL & !(1 << TCP_LISTEN)
+    TCP_STATES & !(1 << TCP_LISTEN)
 }
 
 fn dump_one(
@@ -305,7 +310,8 @@ fn lookup_tcp(sock: &NlSocket, ids: &[TcpId], out: &mut Vec<SockInfo>) -> std::i
 }
 
 /// the socket one lookup answer lists, if it is the socket asked for: None
-/// for a socket that is gone, or a listener a bare four-tuple landed on
+/// for a socket that is gone or in TIME_WAIT, which a full dump leaves out,
+/// or a listener a bare four-tuple landed on
 fn lookup_answer(
     msg_type: u16,
     seq: u32,
@@ -323,6 +329,7 @@ fn lookup_answer(
             Ok(socket.filter(|socket| {
                 id.is_some_and(|id| (socket.local, socket.remote) == (id.local, id.remote))
                     && !socket.is_listener()
+                    && u32::from(socket.state) != TCP_TIME_WAIT
             }))
         }
         netlink::NLMSG_ERROR => {
@@ -760,7 +767,52 @@ mod tests {
 
     #[test]
     fn attribution_dump_requests_listeners() {
-        assert_ne!(STATES_ALL & (1 << TCP_LISTEN), 0);
+        assert_ne!(TCP_STATES & (1 << TCP_LISTEN), 0);
+    }
+
+    #[test]
+    fn dumps_and_lookups_leave_out_time_wait_sockets() {
+        use std::io::Read;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = server.accept().unwrap();
+        let local = client.local_addr().unwrap();
+        let remote = client.peer_addr().unwrap();
+        // the side that closes first keeps the TIME_WAIT socket
+        drop(client);
+        accepted.read_to_end(&mut Vec::new()).unwrap();
+        drop(accepted);
+        let ours = |socket: &SockInfo| {
+            socket.local == (local.ip(), local.port())
+                && socket.remote == (remote.ip(), remote.port())
+        };
+        let lingers = |sockets: &[SockInfo]| {
+            sockets
+                .iter()
+                .any(|socket| ours(socket) && u32::from(socket.state) == TCP_TIME_WAIT)
+        };
+        let mut every = Vec::new();
+        for _ in 0..100 {
+            every.clear();
+            dump_tcp_both_families(STATES_ALL, &mut every).unwrap();
+            if lingers(&every) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(lingers(&every));
+        assert!(!dump_for_attribution().iter().any(ours));
+        assert!(!dump().iter().any(ours));
+        let id = TcpId {
+            local: (local.ip(), local.port()),
+            remote: (remote.ip(), remote.port()),
+            interface: 0,
+            cookie: NO_COOKIE,
+        };
+        let mut found = Vec::new();
+        let sock = NlSocket::open(NETLINK_INET_DIAG).unwrap();
+        lookup_tcp(&sock, &[id], &mut found).unwrap();
+        assert!(found.is_empty());
     }
 
     #[test]

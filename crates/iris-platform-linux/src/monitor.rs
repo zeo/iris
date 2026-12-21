@@ -239,6 +239,10 @@ fn accounting_loop(
     let mut sampler = sockets::Sampler::new();
     let mut opened = HashSet::new();
     let mut flows = Vec::new();
+    // a burst's leftovers go on being freed for a while after its tables
+    // shrink, so one more trim follows a minute after the last
+    const SETTLE: Duration = Duration::from_secs(60);
+    let mut settle_trim = None;
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
@@ -373,6 +377,10 @@ fn accounting_loop(
             socket_owners.release_spare(),
         ];
         if shrunk.contains(&true) {
+            return_free_heap();
+            settle_trim = Some(std::time::Instant::now() + SETTLE);
+        } else if settle_trim.is_some_and(|at| at <= std::time::Instant::now()) {
+            settle_trim = None;
             return_free_heap();
         }
     }

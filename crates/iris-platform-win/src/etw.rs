@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
-    ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
-    WNODE_FLAG_TRACED_GUID,
+    ControlTraceW, CONTROLTRACE_HANDLE, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
 
 // Microsoft-Windows-Kernel-Network: per-app byte counts. manifest provider, so
@@ -182,6 +182,82 @@ fn stop_stale_session(name: &str) {
     }
 }
 
+/// what the byte counts need from one send or receive
+#[derive(Debug, PartialEq)]
+struct NetEvent {
+    pid: u32,
+    size: u32,
+    /// the end expected to be local for the event's direction, then the other
+    ends: Option<(IpAddr, IpAddr)>,
+    local_port: u16,
+}
+
+fn payload(record: &EventRecord) -> &[u8] {
+    const _: () = assert!(size_of::<EventRecord>() == size_of::<EVENT_RECORD>());
+    // ferrisetw keeps the buffer to itself, but its record is a transparent
+    // wrapper over EVENT_RECORD
+    unsafe {
+        let raw = &*std::ptr::from_ref(record).cast::<EVENT_RECORD>();
+        if raw.UserData.is_null() {
+            return &[];
+        }
+        std::slice::from_raw_parts(raw.UserData.cast(), raw.UserDataLength.into())
+    }
+}
+
+/// read the packed fields every version 0 send and receive starts with: PID,
+/// size, daddr, saddr, dport, sport. the schema parser hashes, allocates and
+/// copies a name per field, too much for something that runs per packet
+fn decode(event_id: u16, dir: Dir, payload: &[u8]) -> Option<NetEvent> {
+    fn addresses<const N: usize>(bytes: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])>
+    where
+        IpAddr: From<[u8; N]>,
+    {
+        let (daddr, rest) = bytes.split_first_chunk::<N>()?;
+        let (saddr, rest) = rest.split_first_chunk::<N>()?;
+        Some((IpAddr::from(*daddr), IpAddr::from(*saddr), rest))
+    }
+
+    let (pid, rest) = payload.split_first_chunk()?;
+    let (size, rest) = rest.split_first_chunk()?;
+    let (daddr, saddr, rest) = match event_id {
+        26 | 27 | 58 | 59 => addresses::<16>(rest)?,
+        _ => addresses::<4>(rest)?,
+    };
+    let (dport, rest) = rest.split_first_chunk()?;
+    let (sport, _) = rest.split_first_chunk()?;
+    let (ends, local_port) = match dir {
+        Dir::Sent => ((saddr, daddr), sport),
+        Dir::Recv => ((daddr, saddr), dport),
+    };
+    Some(NetEvent {
+        pid: u32::from_ne_bytes(*pid),
+        size: u32::from_ne_bytes(*size),
+        ends: Some(ends),
+        // the kernel stamps ports in network byte order
+        local_port: u16::from_be_bytes(*local_port),
+    })
+}
+
+/// the same fields looked up by name, for a layout [`decode`] does not know
+fn parse(record: &EventRecord, locator: &SchemaLocator, dir: Dir) -> Option<NetEvent> {
+    let schema = locator.event_schema(record).ok()?;
+    let parser = Parser::create(record, &schema);
+    let (local, other, port) = match dir {
+        Dir::Sent => ("saddr", "daddr", "sport"),
+        Dir::Recv => ("daddr", "saddr", "dport"),
+    };
+    Some(NetEvent {
+        pid: parser.try_parse("PID").ok()?,
+        size: parser.try_parse("size").ok()?,
+        ends: parser
+            .try_parse(local)
+            .ok()
+            .zip(parser.try_parse(other).ok()),
+        local_port: parser.try_parse(port).map_or(0, u16::from_be),
+    })
+}
+
 fn on_net_event(
     record: &EventRecord,
     locator: &SchemaLocator,
@@ -192,18 +268,18 @@ fn on_net_event(
     let Some(dir) = direction(record.event_id()) else {
         return;
     };
-    let Ok(schema) = locator.event_schema(record) else {
+    let decoded = match record.version() {
+        0 => decode(record.event_id(), dir, payload(record)),
+        _ => None,
+    };
+    let Some(NetEvent {
+        pid,
+        size,
+        ends,
+        local_port,
+    }) = decoded.or_else(|| parse(record, locator, dir))
+    else {
         return;
-    };
-    let parser = Parser::create(record, &schema);
-
-    let pid: u32 = match parser.try_parse("PID") {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let size: u32 = match parser.try_parse("size") {
-        Ok(s) => s,
-        Err(_) => return,
     };
     if pid == 0 || size == 0 {
         return;
@@ -214,29 +290,15 @@ fn on_net_event(
         return;
     };
 
-    // the event stamps the packet's addresses; hand the end expected to be
-    // local first, and the map falls back to the other end on a miss
-    let (kind, remote) = match (
-        parser.try_parse::<IpAddr>("saddr"),
-        parser.try_parse::<IpAddr>("daddr"),
-    ) {
-        (Ok(s), Ok(d)) => match dir {
-            Dir::Sent => (adapters.kind_for(s, d), Some(d)),
-            Dir::Recv => (adapters.kind_for(d, s), Some(s)),
-        },
-        _ => (AdapterKind::Other, None),
+    // the map falls back to the other end when the local one misses
+    let (kind, remote) = match ends {
+        Some((local, remote)) => (adapters.kind_for(local, remote), Some(remote)),
+        None => (AdapterKind::Other, None),
     };
     let (sent, recv) = match dir {
         Dir::Sent => (size as u64, 0),
         Dir::Recv => (0, size as u64),
     };
-    // the kernel stamps ports in network byte order
-    let local_port = parser
-        .try_parse::<u16>(match dir {
-            Dir::Sent => "sport",
-            Dir::Recv => "dport",
-        })
-        .map_or(0, u16::from_be);
 
     if let Ok(mut a) = agg.lock() {
         a.record(pid, &path, None, kind, sent, recv);
@@ -260,4 +322,74 @@ fn on_dns_event(record: &EventRecord, locator: &SchemaLocator, map: &DnsMap) {
     };
     let results: String = parser.try_parse("QueryResults").unwrap_or_default();
     dns::record_results(map, &host, &results);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+    use windows::core::GUID;
+
+    fn with_record<T>(
+        event_id: u16,
+        payload: &mut [u8],
+        read: impl FnOnce(&EventRecord) -> T,
+    ) -> T {
+        let mut raw = EVENT_RECORD::default();
+        raw.EventHeader.ProviderId = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
+        raw.EventHeader.EventDescriptor.Id = event_id;
+        raw.UserData = payload.as_mut_ptr().cast();
+        raw.UserDataLength = payload.len() as u16;
+        read(unsafe { &*std::ptr::from_ref(&raw).cast::<EventRecord>() })
+    }
+
+    fn packet(daddr: &[u8], saddr: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(4321u32.to_ne_bytes());
+        bytes.extend(1460u32.to_ne_bytes());
+        bytes.extend(daddr);
+        bytes.extend(saddr);
+        bytes.extend(443u16.to_be_bytes());
+        bytes.extend(50123u16.to_be_bytes());
+        // startime, endtime, seqnum and connid, or a receive's shorter tail
+        bytes.extend([7; 20]);
+        bytes
+    }
+
+    // the schema comes from the provider's manifest on the machine running this
+    #[test]
+    fn packed_fields_match_the_provider_manifest() {
+        let v6 = |last| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last).octets();
+        let v4 = packet(&[203, 0, 113, 9], &[192, 0, 2, 5]);
+        let v6 = packet(&v6(9), &v6(5));
+        let locator = SchemaLocator::default();
+        for (event_id, mut bytes) in [10, 11, 42, 43]
+            .map(|id| (id, v4.clone()))
+            .into_iter()
+            .chain([26, 27, 58, 59].map(|id| (id, v6.clone())))
+        {
+            let dir = direction(event_id).unwrap();
+            with_record(event_id, &mut bytes, |record| {
+                let decoded = decode(event_id, dir, payload(record)).unwrap();
+                assert_eq!((decoded.pid, decoded.size), (4321, 1460));
+                let port = if matches!(dir, Dir::Sent) { 50123 } else { 443 };
+                assert_eq!(decoded.local_port, port);
+                let mut parsed = parse(record, &locator, dir).unwrap();
+                // the parser refuses an address the manifest leaves untyped
+                parsed.ends = parsed.ends.or(decoded.ends);
+                assert_eq!(decoded, parsed, "event {event_id}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_short_payload_is_left_to_the_schema() {
+        let mut bytes = packet(&[203, 0, 113, 9], &[192, 0, 2, 5]);
+        assert!(decode(10, Dir::Sent, &bytes[..20]).is_some());
+        assert!(decode(10, Dir::Sent, &bytes[..19]).is_none());
+        assert!(decode(26, Dir::Sent, &bytes).is_none());
+        with_record(10, &mut bytes[..0], |record| {
+            assert!(payload(record).is_empty())
+        });
+    }
 }

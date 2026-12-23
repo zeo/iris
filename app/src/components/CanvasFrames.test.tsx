@@ -70,7 +70,8 @@ it("cancels a pending graph frame and paints the latest state on return", () => 
     expect(ui.draw).toHaveBeenCalledTimes(3);
     expect(ui.draw).toHaveBeenLastCalledWith(0, 0, 200, 200);
     setData([]);
-    expect(ui.draw).toHaveBeenCalledTimes(4);
+    expect(ui.draw).toHaveBeenCalledTimes(5); // both charts paint with the data
+    expect(ui.frames.size).toBe(0);
   } finally {
     dispose();
   }

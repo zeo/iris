@@ -1,4 +1,4 @@
-import { createEffect, onMount } from "solid-js";
+import { createEffect, on, onMount } from "solid-js";
 import { canvasFrames, skipQuietFrame, watchCanvasTheme } from "../lib/canvas";
 
 // a sample the graph plots: sent/received bytes-per-second at a moment. the ring
@@ -24,7 +24,7 @@ export function BandwidthGraph(props: {
     const unchanged = skipQuietFrame(canvas);
     let paintedTheme: string | undefined;
     let previousStart = 0;
-    const request = canvasFrames(canvas, (force) => {
+    const paint = (force: boolean) => {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
@@ -139,13 +139,16 @@ export function BandwidthGraph(props: {
       samples.forEach((s, i) => (i ? ctx.lineTo(x(i), y(s.sent)) : ctx.moveTo(x(i), y(s.sent))));
       ctx.stroke();
       ctx.globalAlpha = 1;
-    });
+    };
 
+    const request = canvasFrames(canvas, paint);
     watchCanvasTheme(() => paintedTheme, request);
-    createEffect(() => {
-      props.data?.();
-      request();
-    });
+    request();
+    // draw new samples in the frame that shows their numbers. waiting for an
+    // animation frame would lay out and paint the page a second time
+    createEffect(on(() => props.data?.(), () => {
+      if (!document.hidden) paint(false);
+    }, { defer: true }));
   });
 
   return (

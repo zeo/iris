@@ -529,7 +529,7 @@ fn ruleset() -> String {
     )
 }
 
-fn remove_table() {
+pub(crate) fn remove_table() {
     // ignore failure: the table may not exist, which is the desired end state
     let _ = Command::new("nft")
         .args(["delete", "table", "inet", TABLE])

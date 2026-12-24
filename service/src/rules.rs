@@ -348,10 +348,17 @@ impl RuleStore {
             .into_iter()
             .map(|reached| {
                 let blocks = reached.percent >= 100 && reached.limit.action == QuotaAction::Block;
-                if let Some(app) = reached.app.as_ref().filter(|_| blocks) {
-                    self.block_for_quota(app, reached.until_ms);
-                }
-                AlertKind::Watch { reason: WatchReason::Quota, app: reached.app.clone(), message: reached.message() }
+                let message = match reached.app.as_ref().filter(|_| blocks) {
+                    Some(app) if crate::is_essential(app.as_str()) => {
+                        format!("{} spent its quota but stays connected, because Windows needs it", app.file_name())
+                    }
+                    Some(app) => {
+                        self.block_for_quota(app, reached.until_ms);
+                        reached.message()
+                    }
+                    None => reached.message(),
+                };
+                AlertKind::Watch { reason: WatchReason::Quota, app: reached.app.clone(), message }
             })
             .collect();
         self.sync_throttles(now_ms);
@@ -410,6 +417,20 @@ impl RuleStore {
     #[cfg(windows)]
     pub fn release_download_caps(&mut self) {
         self.caps.release_downloads();
+    }
+
+    /// take every filter and cap out of force for good, keeping the saved
+    /// rules for the next start. the firewall is dropped with them, so upkeep
+    /// still running while the engine winds down cannot put a filter back
+    #[cfg(windows)]
+    pub fn release_enforcement(&mut self) -> anyhow::Result<()> {
+        let removed = match self.wfp.take() {
+            Some(mut wfp) => wfp.remove_everything(),
+            None => Ok(()),
+        };
+        let lifted = self.caps.lift();
+        removed?;
+        lifted
     }
 
     pub fn profile_state(&self) -> ProfileState {
@@ -901,6 +922,12 @@ mod fake {
             Ok(())
         }
 
+        #[cfg(windows)]
+        pub fn remove_everything(&mut self) -> EngineResult<()> {
+            self.live.clear();
+            Ok(())
+        }
+
         pub fn apply(
             &mut self,
             path: &str,
@@ -1339,6 +1366,23 @@ pub(crate) mod tests {
         assert!(store.observe_network(None).is_ok());
         assert!(!store.ask_mode());
         drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_goes_back_in_force_after_a_release_and_the_rules_stay_saved() {
+        let dir = scratch("release");
+        write_rules(&dir, &[(1, rule(r"C:\apps\editor.exe")), (2, rule(r"C:\apps\missing.exe"))]);
+        let mut store = open(&dir);
+        store.restore_mode().unwrap();
+        store.release_enforcement().unwrap();
+        store.tend(None, now_ms());
+        assert!(store.retry_deferred().is_err());
+        assert!(store.add(rule(r"C:\apps\chat.exe")).is_err());
+        assert!(!store.ask_mode());
+        drop(store);
+        assert_eq!(open(&dir).list().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -40,6 +40,15 @@ mod svc;
 #[cfg(target_os = "linux")]
 mod trace;
 
+/// remove the firewall tables and the cap tree, which outlive an engine that
+/// was killed rather than stopped
+#[cfg(target_os = "linux")]
+pub fn clear_network() {
+    fw::remove_table();
+    egress::remove_table();
+    shape::remove_leftover();
+}
+
 #[cfg(target_os = "linux")]
 pub use adapters::AdapterMap;
 #[cfg(target_os = "linux")]

@@ -6,7 +6,9 @@ use std::ffi::{c_void, OsStr};
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
-use windows::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
+use windows::Win32::Foundation::{
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+};
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_ACTION,
@@ -138,40 +140,66 @@ unsafe fn configure_recovery(svc: SC_HANDLE) {
     );
 }
 
+/// remove everything iris put on the system. the firewall is cleared whatever
+/// happens to the service, so a half-finished uninstall can be run again
 pub fn uninstall() -> anyhow::Result<()> {
-    unsafe {
-        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
-        let svc = OpenServiceW(scm, PCWSTR(wide(SERVICE_NAME).as_ptr()), SERVICE_ALL_ACCESS)?;
-        stop_and_wait(svc);
-        DeleteService(svc)?;
-        let _ = CloseServiceHandle(svc);
-        let _ = CloseServiceHandle(scm);
-    }
-    tracing::info!("service '{SERVICE_NAME}' removed");
+    let service = delete_service();
     // the engine's filters are persistent so a crash fails closed; with the
     // engine gone for good they would block the machine forever
-    clear_firewall_state()
+    clear_firewall_state()?;
+    service?;
+    tracing::info!("service '{SERVICE_NAME}' removed");
+    Ok(())
+}
+
+fn delete_service() -> anyhow::Result<()> {
+    with_service(|svc| {
+        stop_and_wait(svc);
+        match unsafe { DeleteService(svc) } {
+            Err(error) if error.code() != HRESULT::from_win32(ERROR_SERVICE_MARKED_FOR_DELETE.0) => Err(error.into()),
+            _ => Ok(()),
+        }
+    })
 }
 
 /// recovery for a machine the firewall has locked out: stop the engine if it is
 /// installed, then remove every iris filter and upload cap. the service stays
 /// registered, so the next start or boot enforces the saved rules again
 pub fn clear_firewall() -> anyhow::Result<()> {
-    unsafe {
-        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
-        if let Ok(svc) = OpenServiceW(scm, PCWSTR(wide(SERVICE_NAME).as_ptr()), SERVICE_ALL_ACCESS) {
-            stop_and_wait(svc);
-            let _ = CloseServiceHandle(svc);
-        }
-        let _ = CloseServiceHandle(scm);
-    }
-    clear_firewall_state()
+    let stopped = with_service(|svc| {
+        stop_and_wait(svc);
+        Ok(())
+    });
+    clear_firewall_state()?;
+    stopped
 }
 
+/// run `act` on the engine's service, doing nothing when it is not registered
+fn with_service(act: impl FnOnce(SC_HANDLE) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
+        let result = match OpenServiceW(scm, PCWSTR(wide(SERVICE_NAME).as_ptr()), SERVICE_ALL_ACCESS) {
+            Ok(svc) => {
+                let result = act(svc);
+                let _ = CloseServiceHandle(svc);
+                result
+            }
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0) => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+        let _ = CloseServiceHandle(scm);
+        result
+    }
+}
+
+/// every part runs even when an earlier one fails, so a stuck driver or a
+/// broken powershell never leaves the filters behind
 fn clear_firewall_state() -> anyhow::Result<()> {
-    crate::platform::Wfp::open()?.remove_everything()?;
-    crate::caps::clear_all()?;
+    let filters = crate::platform::Wfp::open().and_then(|mut wfp| wfp.remove_everything());
+    let caps = crate::caps::clear_all();
     crate::platform::divert::stop_driver();
+    filters?;
+    caps?;
     tracing::info!("iris filters and caps removed");
     Ok(())
 }
@@ -212,16 +240,18 @@ fn outbound_targets(blocks: &[crate::platform::OutboundBlock]) -> (Vec<&'static 
 
 /// ask the engine to stop and give it a bounded time to exit, so its own
 /// shutdown cannot race the cleanup that follows
-unsafe fn stop_and_wait(svc: SC_HANDLE) {
+fn stop_and_wait(svc: SC_HANDLE) {
     let mut status = SERVICE_STATUS::default();
-    let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
-    for _ in 0..100 {
-        if QueryServiceStatus(svc, &mut status).is_err() || status.dwCurrentState == SERVICE_STOPPED {
-            return;
+    unsafe {
+        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+        for _ in 0..300 {
+            if QueryServiceStatus(svc, &mut status).is_err() || status.dwCurrentState == SERVICE_STOPPED {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    tracing::warn!("service '{SERVICE_NAME}' did not stop within 10s");
+    tracing::warn!("service '{SERVICE_NAME}' did not stop within 30s");
 }
 
 #[cfg(test)]

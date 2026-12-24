@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Stopping the engine service takes its firewall filters and caps out until it starts again. A crash or a restart of the machine still leaves them in force.
+
+### Fixed
+- Windows: uninstalling Iris removes its firewall filters. The setup removed only the service, so the filters stayed and blocked every app without a rule, installers included, even across restarts. If a crash or an interrupted uninstall still leaves some behind, they stop at the next restart once the service is gone.
+- `--uninstall` and `--clear-firewall` finish the cleanup when the service is already gone or a step fails, and report a filter that would not go.
+- Windows: ask mode no longer holds back name lookups, address leases and the rest of what Windows needs to be online, so a new install does not start offline.
+- Windows: "System" can be allowed. Its rules never took effect.
+- Linux: `--uninstall` clears the firewall tables and upload shaping a killed engine leaves behind, and works when the unit is already gone.
+
 ## [0.3.0] - 2026-12-17
 
 ### Changed

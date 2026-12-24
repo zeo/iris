@@ -278,6 +278,19 @@ pub(crate) async fn watch_rules(_rules: Arc<Mutex<RuleStore>>) -> anyhow::Result
     std::future::pending().await
 }
 
+/// whether blocking `path` would take the whole machine offline
+pub(crate) fn is_essential(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        platform::is_essential(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RollingLog, LOG_ROTATE_BYTES};

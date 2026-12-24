@@ -32,17 +32,18 @@ fn status(
     accepted: ServiceControlAccept,
     exit_code: ServiceExitCode,
 ) -> ServiceStatus {
-    let starting = state == ServiceState::StartPending;
+    let pending = matches!(state, ServiceState::StartPending | ServiceState::StopPending);
     ServiceStatus {
         service_type: SERVICE_TYPE,
         current_state: state,
         controls_accepted: accepted,
         exit_code,
-        checkpoint: u32::from(starting),
+        checkpoint: u32::from(pending),
         // start-pending covers store integrity checks and a full rules
         // re-apply (over a thousand filters on a loaded install), which can
-        // outlast 15s on cold boot; SCM kills the process if the hint lapses
-        wait_hint: if starting {
+        // outlast 15s on cold boot; SCM kills the process if the hint lapses.
+        // stopping takes as many filters out again
+        wait_hint: if pending {
             Duration::from_secs(60)
         } else {
             Duration::default()
@@ -51,13 +52,20 @@ fn status(
     }
 }
 
+/// why the engine's main loop ended
+#[derive(PartialEq)]
+enum Ended {
+    Failed,
+    Asked(ServiceControl),
+}
+
 fn run_service() -> anyhow::Result<()> {
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (stop_tx, stop_rx) = mpsc::channel::<ServiceControl>();
 
     let handler = move |control| -> ServiceControlHandlerResult {
         match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = stop_tx.send(());
+                let _ = stop_tx.send(control);
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -104,40 +112,40 @@ fn run_service() -> anyhow::Result<()> {
     ))?;
 
     let history = store.clone();
-    let failed = rt.block_on(async {
+    let ended = rt.block_on(async {
         let engine = Engine::new();
         let (enrich, panels, supervisor) = crate::plugins::build(store.clone(), engine.clone());
         crate::monitor::spawn(engine.clone(), rules.clone(), store.clone(), enrich.clone());
         tokio::select! {
             r = supervisor.serve() => {
                 tracing::error!("plugin host ended: {r:?}");
-                true
+                Ended::Failed
             }
             r = server::serve(engine, rules.clone(), store.clone(), enrich, panels) => {
                 match r {
                     Err(e) => {
                         tracing::error!("serve loop failed: {e}");
-                        true
+                        Ended::Failed
                     }
                     // serve only returns Ok on a graceful shutdown path; a bare
                     // return here means the listener ended unexpectedly
                     Ok(()) => {
                         tracing::error!("serve loop ended unexpectedly");
-                        true
+                        Ended::Failed
                     }
                 }
             }
             r = server::serve_admin(rules.clone(), store) => {
                 tracing::error!("admin serve loop ended: {r:?}");
-                true
+                Ended::Failed
             }
             r = crate::watch_rules(rules.clone()) => {
                 tracing::error!("firewall watcher ended: {r:?}");
-                true
+                Ended::Failed
             }
-            _ = wait_for_stop(stop_rx) => {
-                tracing::info!("stop requested");
-                false
+            control = wait_for_stop(stop_rx) => {
+                tracing::info!("{control:?} requested");
+                Ended::Asked(control)
             }
         }
     });
@@ -147,17 +155,26 @@ fn run_service() -> anyhow::Result<()> {
         .unwrap_or_else(|e| e.into_inner())
         .write_unwritten();
 
+    let mut rules = rules.lock().unwrap_or_else(|e| e.into_inner());
+    if ended == Ended::Asked(ServiceControl::Stop) {
+        // a stop on purpose turns the firewall off. an uninstaller only stops
+        // and deletes the service, so filters left here would block the machine
+        // with nothing left to lift them
+        let stopping = status(ServiceState::StopPending, ServiceControlAccept::empty(), ServiceExitCode::Win32(0));
+        let _ = status_handle.set_service_status(stopping);
+        if let Err(error) = rules.release_enforcement() {
+            tracing::error!("could not take every iris filter out: {error}");
+        }
+    }
     // a loaded packet driver must not outlive the engine; saved caps come back
     // at the next start
-    rules
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .release_download_caps();
+    rules.release_download_caps();
+    drop(rules);
 
     // report a service-specific error on failure so the SCM recovery policy
     // (restart with backoff, configured at install) actually engages; a clean
     // stop reports success so a user-requested stop stays stopped
-    let exit_code = if failed {
+    let exit_code = if ended == Ended::Failed {
         ServiceExitCode::ServiceSpecific(1)
     } else {
         ServiceExitCode::Win32(0)
@@ -171,9 +188,8 @@ fn run_service() -> anyhow::Result<()> {
 }
 
 // bridge the SCM's synchronous stop signal onto the async runtime
-async fn wait_for_stop(rx: mpsc::Receiver<()>) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = rx.recv();
-    })
-    .await;
+async fn wait_for_stop(rx: mpsc::Receiver<ServiceControl>) -> ServiceControl {
+    tokio::task::spawn_blocking(move || rx.recv().unwrap_or(ServiceControl::Shutdown))
+        .await
+        .unwrap_or(ServiceControl::Shutdown)
 }

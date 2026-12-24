@@ -76,6 +76,20 @@ watchlist file (`%ProgramData%\Iris\watchlist.txt` on Windows,
 `/var/lib/iris/watchlist.txt` on Linux); matching endpoints get a danger badge
 and an alert on first contact.
 
+## If Iris locks you out
+
+Uninstalling Iris removes its firewall filters. If a machine is offline and
+Iris is already gone, versions up to 0.3.0 may have left theirs behind. Any of
+these lifts them:
+
+- Run the offline setup of a current Iris. It needs no connection, and the
+  engine clears old filters when it starts.
+- If `iris-engine.exe` is still on disk, in the `engine` folder of the
+  installation, run `iris-engine.exe --clear-firewall` from an elevated prompt.
+
+With Iris still installed, stopping the Iris Engine service turns its firewall
+off until the service starts again.
+
 ## Plugins
 
 Iris extends through out-of-process plugins rather than code in the engine. A

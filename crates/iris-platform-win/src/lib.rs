@@ -14,6 +14,8 @@ mod dns;
 #[cfg(windows)]
 mod egress;
 #[cfg(windows)]
+mod essential;
+#[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod netevent;
@@ -38,6 +40,8 @@ pub use conn::{kill_connection, ConnCounter};
 pub use dns::{addresses_of, new_map, DnsMap};
 #[cfg(windows)]
 pub use egress::{AppPin, PluginNet};
+#[cfg(windows)]
+pub use essential::is_essential;
 #[cfg(windows)]
 pub use etw::Monitor;
 #[cfg(windows)]

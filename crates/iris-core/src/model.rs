@@ -106,62 +106,6 @@ pub struct KnownApp {
     pub installed: bool,
 }
 
-#[cfg(test)]
-mod app_id_tests {
-    use super::AppId;
-
-    #[test]
-    fn owned_paths_match_borrowed_identity() {
-        for path in [
-            "",
-            " \t\u{2003}",
-            " C:/Program Files/Iris.exe  ",
-            "C:/APP/ΣΙΣ.exe",
-            "C:/İris/Å.exe",
-            "\u{00a0}/opt/X/ß\u{2002}",
-            "/opt/Iris/ß",
-            "c:\\Program Files\\IRIS.exe",
-        ] {
-            assert_eq!(
-                AppId::from_owned_path(path.to_owned()),
-                AppId::from_path(path)
-            );
-        }
-    }
-
-    #[test]
-    fn ordinary_owned_path_reuses_its_buffer() {
-        let path = "C:/Program Files/Iris/IRIS.exe".to_owned();
-        let data = path.as_ptr();
-        let id = AppId::from_owned_path(path);
-        assert_eq!(id.as_str().as_ptr(), data);
-    }
-
-    #[test]
-    fn trims_image_paths() {
-        assert_eq!(
-            AppId::from_path("  /opt/Iris/app  ").as_str(),
-            normalized("/opt/Iris/app")
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn preserves_case_on_case_sensitive_hosts() {
-        assert_ne!(
-            AppId::from_path("/opt/Foo/app"),
-            AppId::from_path("/opt/foo/app")
-        );
-    }
-
-    fn normalized(_path: &str) -> &str {
-        #[cfg(windows)]
-        return "/opt/iris/app";
-        #[cfg(not(windows))]
-        return _path;
-    }
-}
-
 /// a distinct remote endpoint a flow talks to
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Endpoint {
@@ -281,4 +225,60 @@ pub enum ConnState {
     Listen,
     Active,
     Closing,
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::AppId;
+
+    #[test]
+    fn owned_paths_match_borrowed_identity() {
+        for path in [
+            "",
+            " \t\u{2003}",
+            " C:/Program Files/Iris.exe  ",
+            "C:/APP/ΣΙΣ.exe",
+            "C:/İris/Å.exe",
+            "\u{00a0}/opt/X/ß\u{2002}",
+            "/opt/Iris/ß",
+            "c:\\Program Files\\IRIS.exe",
+        ] {
+            assert_eq!(
+                AppId::from_owned_path(path.to_owned()),
+                AppId::from_path(path)
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_owned_path_reuses_its_buffer() {
+        let path = "C:/Program Files/Iris/IRIS.exe".to_owned();
+        let data = path.as_ptr();
+        let id = AppId::from_owned_path(path);
+        assert_eq!(id.as_str().as_ptr(), data);
+    }
+
+    #[test]
+    fn trims_image_paths() {
+        assert_eq!(
+            AppId::from_path("  /opt/Iris/app  ").as_str(),
+            normalized("/opt/Iris/app")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn preserves_case_on_case_sensitive_hosts() {
+        assert_ne!(
+            AppId::from_path("/opt/Foo/app"),
+            AppId::from_path("/opt/foo/app")
+        );
+    }
+
+    fn normalized(_path: &str) -> &str {
+        #[cfg(windows)]
+        return "/opt/iris/app";
+        #[cfg(not(windows))]
+        return _path;
+    }
 }

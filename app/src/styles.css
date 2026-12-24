@@ -1044,7 +1044,7 @@ html {
 .graph-scope {
   position: relative;
 }
-.graph-history-status:not(:empty) {
+.graph-history-status.shown {
   position: absolute;
   inset: 1px;
   display: grid;

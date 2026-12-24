@@ -155,7 +155,7 @@ export function Graph() {
 
       <div class="graph-scope">
         <BandwidthGraph height={300} data={series} fractionAt={range() === "5m" ? engine.liveFraction : undefined} />
-        <div class="graph-history-status" role="status">
+        <div class="graph-history-status" classList={{ shown: !!(singleInterval() || historyStatus()) }} role="status">
           <Show when={singleInterval()} fallback={historyStatus()}>
             {(interval) => (
               <div class="graph-single-interval">

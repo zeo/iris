@@ -19,7 +19,7 @@ All notable changes to this project are documented here. The format follows
 - The wire protocol is now version 19. The setup updates the app and engine together.
 
 ### Fixed
-- Windows: uninstalling Iris removes its firewall filters. The setup removed only the service, so the filters stayed and blocked every app without a rule, installers included, even across restarts. If a crash or an interrupted uninstall still leaves some behind, they stop at the next restart once the service is gone.
+- Windows: uninstalling Iris removes its firewall filters. The setup removed only the service, so the filters stayed and blocked every app without a rule, installers included. If a crash or an interrupted uninstall still leaves some behind, they stop at the next restart once the service is gone.
 - `--uninstall` and `--clear-firewall` finish the cleanup when the service is already gone or a step fails, and report a filter that would not go.
 - Windows: ask mode no longer holds back name lookups, address leases and the rest of what Windows needs to be online, so a new install does not start offline.
 - Windows: "System" can be allowed. Its rules never took effect.

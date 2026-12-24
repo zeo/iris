@@ -115,6 +115,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a program with an embedded signature; the ci image has one"]
+    fn a_signature_counts_only_while_the_file_still_matches_it() {
+        let signed = r"c:\program files\powershell\7\pwsh.exe";
+        assert_eq!(signer(signed).as_deref(), Some("Microsoft Corporation"));
+        let mut bytes = std::fs::read(signed).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        let altered = std::env::temp_dir().join(format!("iris-sign-{}.exe", std::process::id()));
+        std::fs::write(&altered, bytes).unwrap();
+        let answer = signer(&altered.to_string_lossy());
+        std::fs::remove_file(&altered).unwrap();
+        assert_eq!(answer, None);
+    }
+
+    #[test]
     fn a_program_is_named_by_the_file_it_was_built_as() {
         let cmd = format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap());
         assert!(original_name(&cmd).unwrap().to_lowercase().starts_with("cmd.exe"));

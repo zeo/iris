@@ -8,7 +8,7 @@ use crate::engine::Engine;
 use crate::plugins::registry::EnrichmentRegistry;
 use crate::rules::RuleStore;
 use crate::tracker::Tracker;
-use iris_core::{Aggregator, AlertKind, AppSample, EnrichTarget, FirewallMode, Severity};
+use iris_core::{Aggregator, AlertKind, AppSample, EnrichTarget, FirewallMode, Severity, WatchReason};
 use iris_ipc::ServerMessage;
 use iris_store::Store;
 use std::collections::HashSet;
@@ -18,7 +18,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -135,16 +135,19 @@ where
 #[cfg(has_platform)]
 fn start_pending_publisher(
     pending: std::sync::mpsc::Receiver<crate::platform::PendingConnection>,
+    rules: Arc<Mutex<RuleStore>>,
     store: Arc<Mutex<Store>>,
     engine: Engine,
 ) -> io::Result<()> {
     respawn("iris-pending-publisher", move || {
         let mut last_notified = HashMap::new();
+        let mut signers = crate::recognize::Signers::default();
         // drain whatever queued behind the first so a retry storm costs one
         // store lock per batch, not one per denied packet
         while let Ok(first) = pending.recv() {
             let batch: Vec<_> = std::iter::once(first).chain(pending.try_iter()).collect();
             tracing::debug!(count = batch.len(), "received pending connections");
+            let batch = crate::recognize::settle(batch, &rules, &store, &mut signers);
             publish_pending(batch, &store, &engine, &mut last_notified);
         }
     })
@@ -318,7 +321,9 @@ mod tests {
         let mut events = engine.subscribe();
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let (send, pending) = std::sync::mpsc::channel();
-        start_pending_publisher(pending, store, engine).unwrap();
+        let dir = crate::rules::tests::scratch("publisher");
+        let rules = Arc::new(Mutex::new(crate::rules::tests::open(&dir)));
+        start_pending_publisher(pending, rules, store, engine).unwrap();
         send.send(crate::platform::PendingConnection {
             app: AppId::from_path("/usr/bin/receiver-example"),
             remote: Endpoint {
@@ -341,6 +346,7 @@ mod tests {
                 .unwrap()
         });
         assert!(matches!(alert.as_ref(), ServerMessage::Alert(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -528,7 +534,7 @@ pub fn spawn(
         .unwrap_or_else(|error| error.into_inner())
         .take_pending_receiver()
     {
-        if let Err(error) = start_pending_publisher(pending, store.clone(), engine.clone()) {
+        if let Err(error) = start_pending_publisher(pending, rules.clone(), store.clone(), engine.clone()) {
             tracing::error!("cannot start the pending publisher: {error}");
         }
     }
@@ -685,6 +691,8 @@ fn sample_forever(
     #[cfg(all(has_platform, target_os = "windows"))]
     let mut degraded_published = false;
 
+    // apps whose file was swapped, until the rule store has heard of it
+    let mut swapped = Vec::new();
     let mut mode = rules.lock().unwrap_or_else(|e| e.into_inner()).mode();
     #[cfg(target_os = "linux")]
     let mut unhealthy_streak = 0;
@@ -704,13 +712,20 @@ fn sample_forever(
         #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
         let any_online = tick.apps.iter().any(|app| app.online);
         let network = baseline_done.then(|| watcher.probe_network()).flatten();
+        let files = if baseline_done { watcher.probe_files(&tick) } else { Vec::new() };
+        // reported once the store is released, since checking who signed an
+        // app takes a while
+        let mut first_seen = Vec::new();
         {
             let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
             let alerting = baseline_done;
             let fresh_apps = store.record_tick(&tick);
             let host_usage = tracker.take_host_usage();
             if baseline_done {
-                for kind in watcher.observe(&tick, &host_usage, network, &store) {
+                for kind in watcher.observe(&tick, &host_usage, network, &files, &store) {
+                    if let AlertKind::Watch { reason: WatchReason::BinaryChanged, app: Some(app), .. } = &kind {
+                        swapped.push(app.clone());
+                    }
                     let alert = store.insert_alert(&kind, tick.at_ms);
                     engine.publish(ServerMessage::Alert(alert));
                 }
@@ -726,36 +741,45 @@ fn sample_forever(
                         .next();
                     #[cfg(target_os = "linux")]
                     let closed = recent_flows.get(app.app.as_str());
-                    let alert = store.insert_alert(
-                        &AlertKind::NewApp {
-                            app: app.app.clone(),
-                            remote: connection.map(|conn| conn.remote.clone()).or({
-                                #[cfg(target_os = "linux")]
-                                {
-                                    closed.map(|(remote, _)| remote.clone())
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                {
-                                    None
-                                }
-                            }),
-                            direction: connection.map(|conn| conn.direction).or({
-                                #[cfg(target_os = "linux")]
-                                {
-                                    closed.map(|(_, direction)| *direction)
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                {
-                                    None
-                                }
-                            }),
-                        },
-                        now,
-                    );
-                    engine.publish(ServerMessage::Alert(alert));
+                    first_seen.push(AlertKind::NewApp {
+                        app: app.app.clone(),
+                        remote: connection.map(|conn| conn.remote.clone()).or({
+                            #[cfg(target_os = "linux")]
+                            {
+                                closed.map(|(remote, _)| remote.clone())
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                None
+                            }
+                        }),
+                        direction: connection.map(|conn| conn.direction).or({
+                            #[cfg(target_os = "linux")]
+                            {
+                                closed.map(|(_, direction)| *direction)
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                None
+                            }
+                        }),
+                    });
                 }
             }
         }
+        #[cfg(has_platform)]
+        if !swapped.is_empty() {
+            // a held rule store means a change is under way; the next tick
+            // catches up
+            if let Ok(mut rules) = rules.try_lock() {
+                for app in swapped.drain(..) {
+                    if let Err(error) = rules.drop_signed(&app) {
+                        tracing::warn!(app = app.as_str(), "could not take back a signed app's rule: {error}");
+                    }
+                }
+            }
+        }
+        report_first_seen(first_seen, &engine, &rules, &store, now);
 
         // gather remote endpoints not enriched yet, before the tick is moved
         let mut new_targets: Vec<EnrichTarget> = Vec::new();
@@ -864,6 +888,43 @@ fn sample_forever(
             store.prune_usage(now.saturating_sub(45 * 86_400_000));
             store.prune_blocked(now.saturating_sub(30 * 86_400_000));
         }
+    }
+}
+
+/// tell the user about apps that connected for the first time. one windows
+/// itself needs, or a signed one while those are trusted, is only written to
+/// the history: it is already allowed, so there is nothing to answer
+fn report_first_seen(first_seen: Vec<AlertKind>, engine: &Engine, rules: &Mutex<RuleStore>, store: &Mutex<Store>, now: u64) {
+    if first_seen.is_empty() {
+        return;
+    }
+    let trust_signed = rules.try_lock().is_ok_and(|rules| rules.trust_signed());
+    for kind in first_seen {
+        let quiet = matches!(&kind, AlertKind::NewApp { app, direction, .. }
+            if crate::is_essential(app.as_str())
+                || (trust_signed && *direction != Some(iris_core::Direction::Inbound) && signed(app)));
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let alert = store.insert_alert(&kind, now);
+        if quiet {
+            store.ack_alert(alert.id);
+        } else {
+            engine.publish(ServerMessage::Alert(alert));
+        }
+    }
+}
+
+fn signed(app: &iris_core::AppId) -> bool {
+    #[cfg(has_platform)]
+    {
+        let mut unlimited = u32::MAX;
+        crate::recognize::Signers::default()
+            .check(app.as_str(), &mut unlimited)
+            .is_some_and(|file| crate::recognize::vouched(app, &file))
+    }
+    #[cfg(not(has_platform))]
+    {
+        let _ = app;
+        false
     }
 }
 

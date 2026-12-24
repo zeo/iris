@@ -24,6 +24,8 @@ mod network;
 #[cfg(windows)]
 mod proc;
 #[cfg(windows)]
+mod sign;
+#[cfg(windows)]
 mod spawn;
 #[cfg(windows)]
 mod svc;
@@ -48,6 +50,8 @@ pub use etw::Monitor;
 pub use netevent::DeniedConnection as PendingConnection;
 #[cfg(windows)]
 pub use network::current_network;
+#[cfg(windows)]
+pub use sign::{original_name, signer};
 #[cfg(windows)]
 pub use spawn::{random_token, spawn_restricted, RestrictedChild};
 #[cfg(windows)]

@@ -14,6 +14,8 @@ mod paths;
 mod platform;
 mod plugins;
 mod quota;
+#[cfg(has_platform)]
+mod recognize;
 mod rules;
 mod server;
 #[cfg(windows)]
@@ -195,12 +197,12 @@ pub(crate) fn open_rules(store: &Arc<Mutex<Store>>) -> anyhow::Result<Arc<Mutex<
     let mut rules = RuleStore::new()?;
 
     #[cfg(has_platform)]
-    rules.trust_apps(
-        &store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .trusted_apps(),
-    );
+    {
+        let store = store.lock().unwrap_or_else(|error| error.into_inner());
+        rules.trust_apps(&store.trusted_apps());
+        let new_install = store.list_apps().is_empty() && rules.list().is_empty();
+        rules.restore_trust_signed(new_install);
+    }
     #[cfg(not(has_platform))]
     let _ = store;
 

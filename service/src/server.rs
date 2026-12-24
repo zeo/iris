@@ -336,6 +336,20 @@ async fn handle(
                         };
                         reply(&mut send, req, result).await?;
                     }
+                    ClientMessage::GetTrustSigned { req } => {
+                        let result = read_rules(&rules, RuleStore::trust_signed)
+                            .await
+                            .map_or_else(rules_unavailable, Reply::TrustSigned);
+                        reply(&mut send, req, result).await?;
+                    }
+                    ClientMessage::SetTrustSigned { req, trust } => {
+                        let result = if peer.may_manage_rules() {
+                            set_trust_signed(&rules, trust).await
+                        } else {
+                            Reply::Error(NEEDS_ELEVATION.into())
+                        };
+                        reply(&mut send, req, result).await?;
+                    }
                     ClientMessage::ListCaps { req } => {
                         let result = read_rules(&rules, RuleStore::caps)
                             .await
@@ -912,6 +926,10 @@ async fn handle_admin(
                 let result = set_mode(&rules, mode).await;
                 reply(&mut send, req, result).await?;
             }
+            ClientMessage::SetTrustSigned { req, trust } => {
+                let result = set_trust_signed(&rules, trust).await;
+                reply(&mut send, req, result).await?;
+            }
             ClientMessage::SetCap { req, app, up_bytes_per_sec, down_bytes_per_sec } => {
                 let result = set_cap(&rules, app, up_bytes_per_sec, down_bytes_per_sec).await;
                 reply(&mut send, req, result).await?;
@@ -998,6 +1016,18 @@ async fn negotiate(
         }
         _ => Ok(false),
     }
+}
+
+async fn set_trust_signed(rules: &Arc<Mutex<RuleStore>>, trust: bool) -> Reply {
+    let rules = rules.clone();
+    tokio::task::spawn_blocking(move || {
+        match rules.lock().unwrap_or_else(|error| error.into_inner()).set_trust_signed(trust) {
+            Ok(()) => Reply::Ok,
+            Err(error) => Reply::Error(format!("could not change how signed apps are treated: {error}")),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Reply::Error("the change failed".into()))
 }
 
 async fn set_mode(rules: &Arc<Mutex<RuleStore>>, mode: iris_core::FirewallMode) -> Reply {
@@ -1100,6 +1130,8 @@ fn req_of(m: &ClientMessage) -> Option<u64> {
         | ClientMessage::SetRuleGrant { req, .. }
         | ClientMessage::AddRule { req, .. }
         | ClientMessage::GetFirewallMode { req }
+        | ClientMessage::GetTrustSigned { req }
+        | ClientMessage::SetTrustSigned { req, .. }
         | ClientMessage::GetProfiles { req }
         | ClientMessage::ListCaps { req }
         | ClientMessage::GetHealth { req }

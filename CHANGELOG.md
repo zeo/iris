@@ -6,8 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Windows: an app whose publisher's signature Windows verifies can connect out without asking. On for a new install, off for one that updates. Unsigned apps, programs that run whatever script they are given, and anything that listens for connections still ask. The rule goes away if the file loses that signature.
+
 ### Changed
 - Stopping the engine service takes its firewall filters and caps out until it starts again. A crash or a restart of the machine still leaves them in force.
+- An app that updates into a new version folder keeps its rules instead of asking again. An allow carries over only when the same publisher signed both versions; a block always does.
+- "App changed on disk" is raised only when the new file is unsigned or signed by someone else.
+- "New destination" alerts skip browsers and other apps that go everywhere, and stop at five a day.
+- The wire protocol is now version 19. The setup updates the app and engine together.
 
 ### Fixed
 - Windows: uninstalling Iris removes its firewall filters. The setup removed only the service, so the filters stayed and blocked every app without a rule, installers included, even across restarts. If a crash or an interrupted uninstall still leaves some behind, they stop at the next restart once the service is gone.

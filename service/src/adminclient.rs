@@ -30,6 +30,7 @@ pub const FLAGS: &[&str] = &[
     "--quota",
     "--profiles-json",
     "--firewall-mode",
+    "--trust-signed",
     "--rule-remove",
     "--rule-enable",
     "--rule-import",
@@ -102,6 +103,13 @@ fn build_op(args: &[String]) -> anyhow::Result<Op> {
                 .and_then(|mode| FirewallMode::parse(mode))
                 .context("firewall mode must be ask, notify, or lockdown")?;
             Ok(Op::Single(ClientMessage::SetFirewallMode { req: 1, mode }))
+        }
+        Some("--trust-signed") => {
+            let trust = args
+                .get(1)
+                .and_then(|trust| trust.parse().ok())
+                .context("trust-signed must be true or false")?;
+            Ok(Op::Single(ClientMessage::SetTrustSigned { req: 1, trust }))
         }
         Some("--rule-remove") => {
             let id = parse_id(args.get(1))?;

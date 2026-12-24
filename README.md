@@ -32,7 +32,10 @@ only its own pending alert through the active desktop session.
   narrowed to a remote address or network, a port range, or TCP or UDP, and can
   last an hour, a day, or until restart. New apps are held until you answer
   (ask), let through and reported (allow and notify), or everything off the
-  machine is blocked (lockdown).
+  machine is blocked (lockdown). On Windows an app can also connect without
+  asking when its publisher's signature checks out, an updated app keeps the
+  answer its older version got, and Iris warns before you block a part of
+  Windows that every other app needs to get online.
 - **Profiles**: rule sets and a firewall mode that switch with the network,
   recognized by the gateway's hardware address.
 - **Limits**: per-app upload caps, through QoS policies on Windows and an htb
@@ -51,17 +54,18 @@ only its own pending alert through the active desktop session.
   it ages so the store stays small, with CSV export and an optional data-plan
   cap warning. The tray icon can draw live throughput.
 - **Alerts**: the first time a new program reaches the network, Iris flags it
-  and shows a card at the bottom-right of the primary monitor. Settings chooses
-  which kinds of info card appear. Watched addresses raise a flag the moment
-  anything contacts them. Iris also flags a decided app that changed on disk, a
+  and shows a card at the bottom-right of the primary monitor. Show every
+  alert, only the questions, or nothing: the switch is at the top of Alerts, in
+  Settings, in the tray, and behind the bell on each card. Watched addresses raise a flag the moment
+  anything contacts them. Iris also flags a decided app replaced on disk by a file its publisher did
+  not sign, a
   minute of traffic far above an app's usual, an established app reaching a new
   domain, and a gateway answering from a new hardware address. Prompts take
-  input only on their own cards, wait out exclusive fullscreen, and can be
-  paused from the tray.
+  input only on their own cards and wait out exclusive fullscreen.
 - **Plugins**: optional extensions run out of process in a restricted sandbox,
   with capabilities limited to the powers you approve. A plugin can annotate endpoints, raise
   alerts, suggest firewall rules for your review, and show its own panel tab.
-- **Settings**: throughput units, which info cards show, the tray graph, the
+- **Settings**: throughput units, which alerts show on screen, the tray graph, the
   firewall mode, network profiles, rule changes without a prompt, the data plan
   cap, launch at login, and one-click install or removal of the background
   engine.

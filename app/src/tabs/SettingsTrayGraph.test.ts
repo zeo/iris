@@ -83,7 +83,7 @@ it("waits for the legacy tray preference to be migrated before allowing new writ
     mock.preferences.resolve(null);
     await vi.waitFor(() => expect(mock.change).toHaveBeenCalledWith({ enabled: false }));
     expect(toggle.getAttribute("aria-disabled")).toBe("true");
-    expect(root.querySelector('[aria-label="Info cards"]')?.getAttribute("aria-disabled")).toBe("false");
+    expect(root.querySelector('[aria-label="show on screen"] button')?.getAttribute("aria-disabled")).toBe("false");
     toggle.click();
     expect(mock.change).toHaveBeenCalledTimes(1);
 

@@ -7,7 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- Windows: an app whose publisher's signature Windows verifies can connect out without asking. On for a new install, off for one that updates. Unsigned apps, programs that run whatever script they are given, and anything that listens for connections still ask. The rule goes away if the file loses that signature.
+- One switch for what Iris shows on screen: every alert, only the questions, or nothing. It sits at the top of Alerts and in Settings, the tray has it, the bell on each card leads to it, and the choice holds across restarts. It replaces the tray's "Pause connection prompts", which did not.
+- Windows: an app whose publisher's signature Windows verifies can connect out without asking. On for a new install, off for one that updates, and switched under Settings, Firewall. Unsigned apps, programs that run whatever script they are given, and anything that listens for connections still ask. The rule goes away if the file loses that signature.
+- Blocking a part of Windows that every app needs to get online asks again first and says what will happen. A spent data quota never blocks one.
 
 ### Changed
 - Stopping the engine service takes its firewall filters and caps out until it starts again. A crash or a restart of the machine still leaves them in force.

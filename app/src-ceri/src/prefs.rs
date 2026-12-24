@@ -8,18 +8,46 @@ use std::sync::{LazyLock, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostPrefs {
+    /// info cards, for alerts that need no answer
     pub notifications: bool,
+    /// allow and block cards. off holds back every card
+    pub prompts: bool,
     pub tray_graph: bool,
     pub info_cards: InfoCards,
 }
 
 impl Default for HostPrefs {
     fn default() -> Self {
-        HostPrefs { notifications: true, tray_graph: true, info_cards: InfoCards::default() }
+        HostPrefs { notifications: true, prompts: true, tray_graph: true, info_cards: InfoCards::default() }
     }
 }
 
-/// which kinds of alert raise a passing card; decisions always get theirs
+/// how much iris puts on screen by itself. nothing is lost at any level: every
+/// alert still reaches the Alerts view
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardLevel {
+    All,
+    Questions,
+    Off,
+}
+
+impl HostPrefs {
+    pub fn card_level(&self) -> CardLevel {
+        match (self.prompts, self.notifications) {
+            (false, _) => CardLevel::Off,
+            (true, false) => CardLevel::Questions,
+            (true, true) => CardLevel::All,
+        }
+    }
+
+    pub fn set_card_level(&mut self, level: CardLevel) {
+        self.prompts = level != CardLevel::Off;
+        self.notifications = level == CardLevel::All;
+    }
+}
+
+/// which kinds of alert raise a passing card
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InfoCards {
@@ -86,13 +114,25 @@ pub fn update(change: impl FnOnce(&mut HostPrefs)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostPrefs, InfoCards};
+    use super::{CardLevel, HostPrefs, InfoCards};
+
+    #[test]
+    fn a_card_level_survives_a_save_and_older_files_keep_theirs() {
+        for level in [CardLevel::All, CardLevel::Questions, CardLevel::Off] {
+            let mut prefs = HostPrefs::default();
+            prefs.set_card_level(level);
+            let saved = serde_json::to_string(&prefs).unwrap();
+            assert_eq!(serde_json::from_str::<HostPrefs>(&saved).unwrap().card_level(), level);
+        }
+        let old: HostPrefs = serde_json::from_str(r#"{"notifications":false}"#).unwrap();
+        assert_eq!(old.card_level(), CardLevel::Questions);
+    }
 
     #[test]
     fn missing_fields_keep_their_defaults() {
         let prefs: HostPrefs =
             serde_json::from_str(r#"{"tray_graph":false,"info_cards":{"new_app":false}}"#).unwrap();
         let info_cards = InfoCards { new_app: false, ..InfoCards::default() };
-        assert_eq!(prefs, HostPrefs { notifications: true, tray_graph: false, info_cards });
+        assert_eq!(prefs, HostPrefs { tray_graph: false, info_cards, ..HostPrefs::default() });
     }
 }

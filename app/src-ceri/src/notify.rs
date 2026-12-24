@@ -3,6 +3,7 @@
 //! over the pipe, and announces the backlog that accumulated while it was not
 //! running. decisions get their own cards from the prompt module.
 
+use crate::prefs::CardLevel;
 use iris_core::{Alert, AlertKind};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +11,7 @@ use std::sync::{LazyLock, Mutex};
 
 /// host-side notification preferences and per-session dedupe
 pub struct NotifyState {
-    /// mirrors the "Desktop notifications" settings toggle; the frontend syncs
-    /// it at startup and on change. defaults on, matching the UI default.
+    /// whether info cards show; on at every card level but the two quieter ones
     enabled: AtomicBool,
     /// alert ids already toasted this session, so a replayed or restored alert
     /// never toasts twice
@@ -29,17 +29,22 @@ impl Default for NotifyState {
 
 static STATE: LazyLock<NotifyState> = LazyLock::new(NotifyState::default);
 
-pub fn set_notifications_enabled(enabled: bool) {
-    apply_enabled(enabled);
-    crate::prefs::update(|prefs| prefs.notifications = enabled);
+/// change what iris puts on screen, from the tray or the window; each follows
+/// the other
+pub fn set_card_level(app: &ceri::AppHandle, level: CardLevel) {
+    crate::prefs::update(|prefs| prefs.set_card_level(level));
+    apply_card_level(app, level);
+    app.emit("card-level", level);
+}
+
+pub fn apply_card_level(app: &ceri::AppHandle, level: CardLevel) {
+    STATE.enabled.store(level == CardLevel::All, Ordering::Release);
+    crate::prompt::set_snoozed(app, level == CardLevel::Off);
+    crate::refresh_card_menu(app, level);
 }
 
 pub fn set_info_cards(cards: crate::prefs::InfoCards) {
     crate::prefs::update(|prefs| prefs.info_cards = cards);
-}
-
-pub fn apply_enabled(enabled: bool) {
-    STATE.enabled.store(enabled, Ordering::Release);
 }
 
 /// whether this alert is handled by the actionable connection-prompt window

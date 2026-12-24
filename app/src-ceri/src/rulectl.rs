@@ -155,6 +155,11 @@ pub async fn set_firewall_mode(app: ceri::AppHandle, mode: String) -> Result<(),
     Ok(())
 }
 
+pub async fn set_trust_signed(trust: bool) -> Result<(), String> {
+    let args = vec!["--trust-signed".into(), trust.to_string()];
+    mutate(EngineCmd::SetTrustSigned(trust), args).await
+}
+
 pub async fn rule_remove(id: i64) -> Result<(), String> {
     let args = vec!["--rule-remove".into(), id.to_string()];
     mutate(EngineCmd::RemoveRule(id), args).await

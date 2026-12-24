@@ -145,6 +145,8 @@ pub enum EngineCmd {
     SetRuleEnabled(i64, bool),
     GetRuleGrant,
     GetFirewallMode,
+    GetTrustSigned,
+    SetTrustSigned(bool),
     GetProfiles,
     ListCaps,
     ListQuotas,
@@ -293,6 +295,14 @@ pub async fn engine_health() -> Result<iris_ipc::message::Health, String> {
 pub async fn get_profiles() -> Result<iris_core::ProfileState, String> {
     match dispatch(EngineCmd::GetProfiles).await? {
         Reply::Profiles(state) => Ok(state),
+        Reply::Error(error) => Err(error),
+        _ => Err("unexpected reply".into()),
+    }
+}
+
+pub async fn trust_signed() -> Result<bool, String> {
+    match dispatch(EngineCmd::GetTrustSigned).await? {
+        Reply::TrustSigned(trust) => Ok(trust),
         Reply::Error(error) => Err(error),
         _ => Err("unexpected reply".into()),
     }
@@ -796,6 +806,8 @@ async fn session(app: &AppHandle, rx: &mut mpsc::Receiver<Command>) -> anyhow::R
                         ClientMessage::SetRuleEnabled { req, id, enabled },
                     EngineCmd::GetRuleGrant => ClientMessage::GetRuleGrant { req },
                     EngineCmd::GetFirewallMode => ClientMessage::GetFirewallMode { req },
+                    EngineCmd::GetTrustSigned => ClientMessage::GetTrustSigned { req },
+                    EngineCmd::SetTrustSigned(trust) => ClientMessage::SetTrustSigned { req, trust },
                     EngineCmd::GetProfiles => ClientMessage::GetProfiles { req },
                     EngineCmd::ListCaps => ClientMessage::ListCaps { req },
                     EngineCmd::ListQuotas => ClientMessage::ListQuotas { req },

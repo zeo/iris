@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { confirmBlock } from "./essential";
 import { invoke, listen } from "./host";
 import { fileName } from "./path";
 
@@ -138,7 +139,8 @@ export async function ackAll(): Promise<void> {
   setAlerts((current) => current.map((x) => (acked.has(x.id) ? { ...x, acknowledged: true } : x)));
 }
 
-export async function decideAlert(id: number, action: "allow" | "block"): Promise<void> {
+export async function decideAlert({ id, kind }: Alert, action: "allow" | "block"): Promise<void> {
+  if (action === "block" && kind.kind === "new_app" && !(await confirmBlock(kind.app))) return;
   await invoke("decide_alert", { id, action });
   setAlerts((current) =>
     current.map((alert) => (alert.id === id ? { ...alert, acknowledged: true } : alert)),

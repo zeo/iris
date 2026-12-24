@@ -19,7 +19,7 @@ vi.mock("./lib/engine", () => ({
   serviceOffer: () => null,
   setTickCadence: vi.fn(),
 }));
-vi.mock("./lib/host", () => ({ invoke: vi.fn(async () => undefined) }));
+vi.mock("./lib/host", () => ({ invoke: vi.fn(async () => undefined), listen: vi.fn(async () => () => undefined) }));
 vi.mock("./lib/alerts", () => ({ initAlerts: vi.fn(), refreshAlerts: vi.fn(), unackedCount: () => 0 }));
 vi.mock("./lib/quota", () => ({ initQuota: vi.fn() }));
 vi.mock("./lib/theme", () => ({ createTheme: () => ({ pref: () => "system", cycle: vi.fn() }) }));

@@ -41,7 +41,7 @@ afterEach(() => {
 
 const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const card = () => host.querySelector<HTMLElement>(".connection-prompt.info");
-const dismiss = () => card()?.querySelector<HTMLButtonElement>("button");
+const dismiss = () => card()?.querySelector<HTMLButtonElement>('button[aria-label^="Dismiss"]');
 const wasDismissed = () => vi.mocked(invoke).mock.calls.some(([name]) => name === "dismiss_info_card");
 
 it("keeps a non-actionable card focused across refresh and resumes its timeout on blur", async () => {

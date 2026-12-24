@@ -1,4 +1,5 @@
 import { batch, createSignal } from "solid-js";
+import { confirmBlock } from "./essential";
 import { invoke } from "./host";
 import { pathKey } from "./path";
 
@@ -141,6 +142,8 @@ export async function addRule(
   action: "allow" | "block",
   options?: RuleOptions,
 ): Promise<void> {
+  // a block limited to one host leaves the rest of the app's traffic alone
+  if (action === "block" && !options?.remote && !(await confirmBlock(path))) return;
   await invoke("rule_add", { path, direction, action, options });
   await refreshRules();
 }
@@ -185,10 +188,7 @@ export async function setCap(path: string, upBytesPerSec: number | null, downByt
   }
 }
 
-export async function blockApp(path: string): Promise<void> {
-  await invoke("rule_add", { path, direction: "outbound", action: "block" });
-  await refreshRules();
-}
+export const blockApp = (path: string): Promise<void> => addRule(path, "outbound", "block");
 
 export async function unblockApp(path: string): Promise<void> {
   const p = pathKey(path);
@@ -209,6 +209,8 @@ export async function removeRule(id: number): Promise<void> {
 }
 
 export async function setRuleEnabled(id: number, enabled: boolean): Promise<void> {
+  const rule = enabled && rules().find((stored) => stored.id === id)?.rule;
+  if (rule && rule.action === "block" && !rule.scope?.remote && !(await confirmBlock(rule.app))) return;
   await invoke("rule_set_enabled", { id, enabled });
   await refreshRules();
 }

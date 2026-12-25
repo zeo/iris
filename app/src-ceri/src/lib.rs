@@ -30,7 +30,10 @@ pub struct DisplayScale(pub Mutex<f64>);
 static DISPLAY_SCALE: DisplayScale = DisplayScale(Mutex::new(1.0));
 
 const IDENTIFIER: &str = "lt.rot.iris";
-const ICON: &[u8] = include_bytes!("../icons/icon.png");
+/// icon.png at 256 pixels, the largest size anything here draws it
+const ICON: &[u8] = include_bytes!("../icons/icon.webp");
+// ceri scales down and encodes a larger file again on every start
+const _: () = assert!(ICON.len() <= 64 * 1024);
 
 static APP: OnceLock<ceri::AppHandle> = OnceLock::new();
 

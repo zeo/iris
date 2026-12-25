@@ -1,10 +1,11 @@
 //! iris's own watchers, run on the monitor thread once per tick: an app moving
 //! far more data than usual, an established app reaching a new domain, a
-//! decided app replaced on disk, and a gateway answering from a new hardware
-//! address. each one is rate limited, since an alert nobody reads is noise.
+//! watched app replaced on disk by a file its publisher did not sign, and a
+//! gateway answering from a new hardware address. each one is rate limited,
+//! since an alert nobody reads is noise.
 
 use iris_core::{AlertKind, AppId, Granularity, HostUsage, NetworkIdentity, StatsTick, WatchReason};
-use iris_store::Store;
+use iris_store::{Fingerprint, Store};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -21,10 +22,17 @@ const SPIKE_COOLDOWN_MS: u64 = 3_600_000;
 /// that it is still showing what it normally talks to
 const NEW_HOST_LEARNING_MS: u64 = 7 * 86_400_000;
 const NEW_HOST_PER_APP_PER_DAY: u32 = 3;
+/// and this many a day across every app
+const NEW_HOST_PER_DAY: u32 = 5;
+/// an app that has reached this many domains goes wherever its user does, as a
+/// browser or a mail client does, so one more says nothing
+const ROAMING_DOMAINS: usize = 100;
 /// known domains held in memory across all apps before the cache is dropped
 const KNOWN_DOMAINS_CAP: usize = 20_000;
 
 const FINGERPRINT_EVERY_TICKS: u64 = 60;
+/// new or changed files verified per round, since each one is read whole
+const VERIFY_PER_ROUND: u32 = 4;
 const DECISIONS_EVERY_TICKS: u64 = 300;
 const GATEWAY_EVERY_TICKS: u64 = 30;
 
@@ -42,7 +50,10 @@ pub struct Watcher {
     spikes: HashMap<String, Spike>,
     domains: HashMap<String, HashSet<String>>,
     new_host_budget: HashMap<String, (u64, u32)>,
-    decided: HashSet<String>,
+    new_hosts_today: (u64, u32),
+    watched: HashSet<String>,
+    #[cfg(has_platform)]
+    signers: crate::recognize::Signers,
 }
 
 impl Watcher {
@@ -56,24 +67,51 @@ impl Watcher {
         None
     }
 
+    /// fingerprint the watched apps' files when this tick's observation will
+    /// compare them. reading a program takes a while, so it runs before the
+    /// store lock is taken; what does not fit in this round waits for the next
+    pub fn probe_files(&mut self, tick: &StatsTick) -> Vec<(AppId, Fingerprint)> {
+        #[cfg(has_platform)]
+        if self.ticks.is_multiple_of(FINGERPRINT_EVERY_TICKS) {
+            let mut budget = VERIFY_PER_ROUND;
+            return tick
+                .apps
+                .iter()
+                .filter(|app| app.online && self.watched.contains(app.app.as_str()))
+                .filter_map(|app| Some((app.app.clone(), self.signers.check(app.app.as_str(), &mut budget)?)))
+                .collect();
+        }
+        let _ = tick;
+        Vec::new()
+    }
+
     /// look over one tick and its per-host split, before the split is stored.
-    /// `network` is what [`Self::probe_network`] returned for this tick
+    /// `network` and `files` are what [`Self::probe_network`] and
+    /// [`Self::probe_files`] returned for this tick
     pub fn observe(
         &mut self,
         tick: &StatsTick,
         hosts: &[HostUsage],
         network: Option<NetworkIdentity>,
+        files: &[(AppId, Fingerprint)],
         store: &Store,
     ) -> Vec<AlertKind> {
         let mut alerts = Vec::new();
         if self.ticks.is_multiple_of(DECISIONS_EVERY_TICKS) {
-            self.decided = store.trusted_apps().into_iter().collect();
+            self.watched = store.watched_apps().into_iter().collect();
             self.trim(tick.at_ms);
         }
         self.spikes(tick, &mut alerts);
         self.new_hosts(tick.at_ms, hosts, store, &mut alerts);
-        if self.ticks.is_multiple_of(FINGERPRINT_EVERY_TICKS) {
-            self.fingerprints(tick, store, &mut alerts);
+        for (app, current) in files {
+            let previous = store.replace_fingerprint(app.as_str(), current);
+            if let Some(message) = previous.and_then(|previous| judge_change(app, &previous, current)) {
+                alerts.push(AlertKind::Watch {
+                    reason: WatchReason::BinaryChanged,
+                    app: Some(app.clone()),
+                    message,
+                });
+            }
         }
         if let Some(network) = network {
             gateway(&network, store, &mut alerts);
@@ -137,6 +175,9 @@ impl Watcher {
                 continue;
             }
             known.insert(domain.as_ref().to_owned());
+            if known.len() > ROAMING_DOMAINS {
+                continue;
+            }
             let established = store
                 .first_seen(row.app.as_str())
                 .is_some_and(|first| now.saturating_sub(first) >= NEW_HOST_LEARNING_MS);
@@ -148,10 +189,14 @@ impl Watcher {
             if budget.0 != day {
                 *budget = (day, 0);
             }
-            if budget.1 >= NEW_HOST_PER_APP_PER_DAY {
+            if self.new_hosts_today.0 != day {
+                self.new_hosts_today = (day, 0);
+            }
+            if budget.1 >= NEW_HOST_PER_APP_PER_DAY || self.new_hosts_today.1 >= NEW_HOST_PER_DAY {
                 continue;
             }
             budget.1 += 1;
+            self.new_hosts_today.1 += 1;
             alerts.push(AlertKind::Watch {
                 reason: WatchReason::NewHost,
                 app: Some(row.app.clone()),
@@ -159,32 +204,26 @@ impl Watcher {
             });
         }
     }
+}
 
-    fn fingerprints(&mut self, tick: &StatsTick, store: &Store, alerts: &mut Vec<AlertKind>) {
-        for app in tick.apps.iter().filter(|app| app.online) {
-            if !self.decided.contains(app.app.as_str()) {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(app.app.as_str()) else {
-                continue;
-            };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |since| since.as_millis() as u64);
-            let previous = store.replace_fingerprint(app.app.as_str(), meta.len(), modified);
-            if previous.is_some_and(|previous| previous != (meta.len(), modified)) {
-                alerts.push(AlertKind::Watch {
-                    reason: WatchReason::BinaryChanged,
-                    app: Some(app.app.clone()),
-                    message: format!(
-                        "{} changed on disk since you decided about it; an update does this, so does tampering",
-                        app.app.file_name()
-                    ),
-                });
-            }
+/// what to say about a watched file that changed, or nothing when its
+/// publisher signed the new one too, as an update does
+fn judge_change(app: &AppId, previous: &Fingerprint, current: &Fingerprint) -> Option<String> {
+    if (previous.size, previous.modified_ms) == (current.size, current.modified_ms) {
+        return None;
+    }
+    let name = app.file_name();
+    match (&previous.signer, &current.signer) {
+        (Some(before), Some(now)) if before == now => None,
+        (Some(before), Some(now)) => {
+            Some(format!("{name} changed on disk and is now signed by {now} instead of {before}"))
         }
+        (Some(before), None) => Some(format!(
+            "{name} changed on disk and no longer carries the signature of {before}; an update rarely does this, tampering does"
+        )),
+        (None, _) => Some(format!(
+            "{name} changed on disk since you decided about it; an update does this, so does tampering"
+        )),
     }
 }
 
@@ -293,11 +332,11 @@ mod tests {
         let minute = 60_000;
         let mut raised = Vec::new();
         for n in 1..=12 {
-            raised.extend(watcher.observe(&tick(n * minute, 1024 * 1024), &[], None, &store));
+            raised.extend(watcher.observe(&tick(n * minute, 1024 * 1024), &[], None, &[], &store));
         }
         assert!(raised.is_empty(), "steady traffic is not a spike");
-        raised.extend(watcher.observe(&tick(13 * minute, 600 * 1024 * 1024), &[], None, &store));
-        raised.extend(watcher.observe(&tick(14 * minute, 1024 * 1024), &[], None, &store));
+        raised.extend(watcher.observe(&tick(13 * minute, 600 * 1024 * 1024), &[], None, &[], &store));
+        raised.extend(watcher.observe(&tick(14 * minute, 1024 * 1024), &[], None, &[], &store));
         let spikes: Vec<_> = raised
             .iter()
             .filter(|kind| matches!(kind, AlertKind::Watch { reason: WatchReason::TrafficSpike, .. }))
@@ -313,9 +352,9 @@ mod tests {
         let row = |host: &str| HostUsage { app: app.clone(), host: host.into(), bytes: ByteCounts { sent: 1, recv: 1 } };
         let mut watcher = Watcher::default();
         let later = NEW_HOST_LEARNING_MS + 1;
-        let first = watcher.observe(&tick(later, 0), &[row("api.example.com"), row("203.0.113.9")], None, &store);
+        let first = watcher.observe(&tick(later, 0), &[row("api.example.com"), row("203.0.113.9")], None, &[], &store);
         assert_eq!(first.len(), 1);
-        let again = watcher.observe(&tick(later + 1000, 0), &[row("cdn.example.com")], None, &store);
+        let again = watcher.observe(&tick(later + 1000, 0), &[row("cdn.example.com")], None, &[], &store);
         assert!(again.is_empty(), "same registrable domain");
 
         let young = AppId::from_path("c:/apps/new.exe");
@@ -324,9 +363,49 @@ mod tests {
             &tick(later + 2000, 0),
             &[HostUsage { app: young, host: "other.example.org".into(), bytes: ByteCounts::default() }],
             None,
+            &[],
             &store,
         );
         assert!(quiet.is_empty(), "still learning");
+    }
+
+    #[test]
+    fn an_app_that_goes_everywhere_and_a_busy_day_stay_quiet() {
+        let store = Store::open_in_memory().unwrap();
+        let mut watcher = Watcher::default();
+        let now = NEW_HOST_LEARNING_MS + 1;
+        let row = |app: &str, host: String| HostUsage { app: AppId::from_path(app), host, bytes: ByteCounts::default() };
+        let raised = |watcher: &mut Watcher, at: u64, hosts: &[HostUsage]| {
+            watcher.observe(&tick(at, 0), hosts, None, &[], &store).len()
+        };
+        for n in 0..4 {
+            store.ensure_app(AppId::from_path(&format!("c:/apps/{n}.exe")).as_str(), None, 0);
+        }
+        let busy: Vec<_> = (0..4)
+            .flat_map(|app| (0..3).map(move |host| (app, host)))
+            .map(|(app, host)| row(&format!("c:/apps/{app}.exe"), format!("{app}{host}.example")))
+            .collect();
+        assert_eq!(raised(&mut watcher, now, &busy), NEW_HOST_PER_DAY as usize);
+
+        let browser = "c:/apps/browser.exe";
+        store.ensure_app(AppId::from_path(browser).as_str(), None, 0);
+        let visited: Vec<_> = (0..ROAMING_DOMAINS).map(|n| row(browser, format!("site{n}.example"))).collect();
+        raised(&mut watcher, now + 1000, &visited);
+        assert_eq!(raised(&mut watcher, now + 86_400_000, &[row(browser, "another.example".into())]), 0);
+        assert_eq!(raised(&mut watcher, now + 86_401_000, &[row("c:/apps/1.exe", "another.example".into())]), 1);
+    }
+
+    #[test]
+    fn a_change_is_worth_an_alert_only_without_the_same_signature() {
+        let app = AppId::from_path("c:/apps/chat.exe");
+        let file = |size, signer: Option<&str>| Fingerprint { size, modified_ms: 1, signer: signer.map(str::to_owned) };
+        let judge = |before, now| judge_change(&app, &before, &now);
+        assert_eq!(judge(file(1, None), file(1, Some("Example Ltd"))), None, "only the signer was learned");
+        assert_eq!(judge(file(1, Some("Example Ltd")), file(2, Some("Example Ltd"))), None);
+        assert!(judge(file(1, None), file(2, Some("Example Ltd"))).is_some());
+        let swapped = judge(file(1, Some("Example Ltd")), file(2, Some("Someone Else"))).unwrap();
+        assert!(swapped.contains("signed by Someone Else instead of Example Ltd"));
+        assert!(judge(file(1, Some("Example Ltd")), file(2, None)).unwrap().contains("no longer carries"));
     }
 
     #[test]
@@ -362,7 +441,7 @@ mod tests {
             let at = now + n * 1000;
             let known = [row("api.existing.co.uk"), row("assets.service.test"), row("::FFFF:192.0.2.1")];
             assert!(watcher
-                .observe(&tick(at, 0), &known, None, &store)
+                .observe(&tick(at, 0), &known, None, &[], &store)
                 .is_empty());
             assert_eq!(watcher.domains[app.as_str()].len(), 2);
         }
@@ -374,12 +453,12 @@ mod tests {
         ];
         assert_eq!(
             watcher
-                .observe(&tick(now + 2_000, 0), &fresh, None, &store)
+                .observe(&tick(now + 2_000, 0), &fresh, None, &[], &store)
                 .len(),
             3
         );
         assert!(watcher
-            .observe(&tick(now + 3_000, 0), &fresh, None, &store)
+            .observe(&tick(now + 3_000, 0), &fresh, None, &[], &store)
             .is_empty());
     }
 

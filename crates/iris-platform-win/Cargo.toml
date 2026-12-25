@@ -25,6 +25,9 @@ windows = { version = "0.62", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_System_JobObjects",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",
@@ -33,6 +36,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Rpc",
     "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
     "Win32_System_Diagnostics_ToolHelp",
 ] }

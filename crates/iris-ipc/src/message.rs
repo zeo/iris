@@ -31,7 +31,8 @@ use std::net::IpAddr;
 /// the addresses a host name resolved to, adds the blocked-connection log,
 /// lets an app's data quota slow it instead of blocking it, and reports which
 /// outbound-blocking firewall profiles group policy sets.
-pub const PROTOCOL_VERSION: u32 = 18;
+/// v19 adds whether signed apps connect without asking.
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// conditions that quietly undermine the engine, for the UI to surface
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -149,6 +150,15 @@ pub enum ClientMessage {
     SetFirewallMode {
         req: u64,
         mode: FirewallMode,
+    },
+    GetTrustSigned {
+        req: u64,
+    },
+    /// whether a verified signature lets an undecided app connect out without
+    /// asking. privileged like the mode
+    SetTrustSigned {
+        req: u64,
+        trust: bool,
     },
     RemoveRule {
         req: u64,
@@ -323,6 +333,7 @@ pub enum Reply {
     /// whether the delegated rule-management grant is in force
     RuleGrant(bool),
     FirewallMode(FirewallMode),
+    TrustSigned(bool),
     Profiles(ProfileState),
     Caps(Vec<RateCap>),
     Quotas(Vec<Quota>),

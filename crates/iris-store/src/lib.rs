@@ -15,6 +15,15 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
+/// what an app's file looked like when it was last checked
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub size: u64,
+    pub modified_ms: u64,
+    /// the publisher whose signature windows verified on it
+    pub signer: Option<String>,
+}
+
 const LAST_SEEN_WRITE_INTERVAL_MS: u64 = 60_000;
 
 /// SQLite's default page cache is 2 MB, which the integrity check at open fills
@@ -151,7 +160,11 @@ const HOST_USAGE_LIMIT: i64 = 500;
 const BLOCKED_KEEP: i64 = 5000;
 
 /// bump when the schema changes; drives the migration ladder in [`Store::migrate`]
-const SCHEMA_VERSION: i64 = 10;
+/// v11: who signed each fingerprinted file, so an update by the same publisher
+/// is told apart from a replaced file
+const SCHEMA_V11_SIGNER: &str = "ALTER TABLE app_fingerprint ADD COLUMN signer TEXT;";
+
+const SCHEMA_VERSION: i64 = 11;
 
 const USAGE_UPSERT: &str = "INSERT INTO usage(path, bucket, sent, recv) VALUES (?1, ?2, ?3, ?4)
      ON CONFLICT(path, bucket) DO UPDATE SET sent = sent + ?3, recv = recv + ?4";
@@ -400,6 +413,9 @@ impl Store {
         if version < 10 {
             self.conn.execute_batch(SCHEMA_V10_BLOCKED)?;
         }
+        if version < 11 {
+            self.conn.execute_batch(SCHEMA_V11_SIGNER)?;
+        }
         if version < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -490,6 +506,18 @@ impl Store {
         statement
             .query_map([], |row| row.get(0))
             .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// every app whose file is worth watching for a swap: the ones the user
+    /// allowed, and undecided ones a signature let through
+    pub fn watched_apps(&self) -> Vec<String> {
+        self.conn
+            .prepare(
+                "SELECT path FROM apps WHERE decision = 'allow'
+                    OR (decision IS NULL AND path IN (SELECT path FROM app_fingerprint))",
+            )
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
             .unwrap_or_default()
     }
 
@@ -749,22 +777,34 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// swap in an app's current file fingerprint, returning the one it replaces
-    pub fn replace_fingerprint(&self, path: &str, size: u64, modified_ms: u64) -> Option<(u64, u64)> {
-        let previous = self
-            .conn
+    pub fn fingerprint(&self, path: &str) -> Option<Fingerprint> {
+        self.conn
             .query_row(
-                "SELECT size, modified_ms FROM app_fingerprint WHERE path = ?1",
+                "SELECT size, modified_ms, signer FROM app_fingerprint WHERE path = ?1",
                 [path],
-                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+                |row| {
+                    Ok(Fingerprint {
+                        size: row.get::<_, i64>(0)? as u64,
+                        modified_ms: row.get::<_, i64>(1)? as u64,
+                        signer: row.get(2)?,
+                    })
+                },
             )
             .optional()
             .ok()
-            .flatten();
+            .flatten()
+    }
+
+    /// swap in an app's current file fingerprint, returning the one it replaces
+    pub fn replace_fingerprint(&self, path: &str, current: &Fingerprint) -> Option<Fingerprint> {
+        let previous = self.fingerprint(path);
+        if previous.as_ref() == Some(current) {
+            return previous;
+        }
         if let Err(error) = self.conn.execute(
-            "INSERT INTO app_fingerprint(path, size, modified_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(path) DO UPDATE SET size = ?2, modified_ms = ?3",
-            params![path, size as i64, modified_ms as i64],
+            "INSERT INTO app_fingerprint(path, size, modified_ms, signer) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET size = ?2, modified_ms = ?3, signer = ?4",
+            params![path, current.size as i64, current.modified_ms as i64, current.signer],
         ) {
             tracing::warn!("could not record fingerprint for {path}: {error}");
         }
@@ -1571,8 +1611,11 @@ mod tests {
     #[test]
     fn watch_memory_reports_only_real_changes() {
         let store = super::Store::open_in_memory().expect("store");
-        assert_eq!(store.replace_fingerprint("c:/a.exe", 10, 100), None);
-        assert_eq!(store.replace_fingerprint("c:/a.exe", 12, 200), Some((10, 100)));
+        let old = super::Fingerprint { size: 10, modified_ms: 100, signer: None };
+        let new = super::Fingerprint { size: 12, modified_ms: 200, signer: Some("Example Ltd".into()) };
+        assert_eq!(store.replace_fingerprint("c:/a.exe", &old), None);
+        assert_eq!(store.replace_fingerprint("c:/a.exe", &new), Some(old));
+        assert_eq!(store.fingerprint("c:/a.exe"), Some(new));
         assert_eq!(store.replace_gateway_mac("Ethernet via 192.168.1.1", "aa"), None);
         assert_eq!(store.replace_gateway_mac("Ethernet via 192.168.1.1", "aa"), None);
         assert_eq!(

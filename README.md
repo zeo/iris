@@ -31,6 +31,12 @@ The firewall mode decides what happens to an app without a rule:
 - allow and notify: let it through and tell you
 - lockdown: block everything that leaves the machine
 
+On Windows, apps with a valid publisher signature can connect without asking.
+This is on for a new installation and off when you update from 0.3.0 or older; the
+switch is in Settings, Firewall. An updated app keeps the answer its older version
+got. Iris warns you before you block a part of Windows that other apps need to get
+online.
+
 Profiles switch the rules and the mode when you change networks. Iris recognises
 a network by its gateway's hardware address.
 
@@ -60,14 +66,16 @@ The tray icon can also show live throughput.
 Iris shows a card at the bottom right of the primary monitor the first time a
 program uses the network. It also reports:
 
-- an app with a rule whose file changed on disk
+- an app with a rule whose file changed on disk, unless its publisher signed the
+  new file
 - a minute of traffic far above an app's usual amount
 - an established app reaching a new domain
 - a gateway answering from a new hardware address
 - contact with an address on your watchlist
 
 Settings chooses which of these cards appear. Cards wait while a program is in
-exclusive fullscreen, and can be paused from the tray.
+exclusive fullscreen, and can be paused from the tray. The Alerts tab has the same
+switch, and the bell on each card opens it.
 
 The watchlist is a text file with one IP or CIDR per line and `#` for comments:
 `%ProgramData%\Iris\watchlist.txt` on Windows, `/var/lib/iris/watchlist.txt` on
@@ -90,6 +98,20 @@ later changes in the active desktop session need no prompt. Two cases differ:
   one alert.
 - Restoring rules from a file always asks once for the whole file, even on an
   authorized account.
+
+## If Iris locks you out
+
+Uninstalling Iris removes its firewall filters. Versions up to 0.3.0 could leave
+them behind, which can keep a machine offline after Iris is gone. Either of these
+removes them:
+
+- Run the offline setup of a current Iris. It needs no connection, and the engine
+  clears old filters when it starts.
+- If `iris-engine.exe` is still on disk, in the `engine` folder of the
+  installation, run `iris-engine.exe --clear-firewall` from an elevated prompt.
+
+With Iris still installed, stopping the Iris Engine service turns its firewall off
+until the service starts again.
 
 ## Plugins
 

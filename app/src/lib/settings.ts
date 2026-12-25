@@ -1,4 +1,4 @@
-import { invoke } from "./host";
+import { invoke, listen } from "./host";
 import { batch, createSignal } from "solid-js";
 import { persisted } from "./persist";
 
@@ -11,7 +11,11 @@ export type RateUnits = "bytes" | "bits";
 // usually quoted). totals always stay in bytes.
 const [rateUnits, setRateUnits] = persisted<RateUnits>("settings.rateUnits", "bytes");
 
-// which kinds of passing card show; decision prompts always do
+/// how much iris raises on screen: every alert, only allow and block questions,
+/// or nothing
+export type CardLevel = "all" | "questions" | "off";
+
+// which kinds of passing card show while every alert does
 export type InfoKind = "new_app" | "watch" | "quota" | "caps" | "plugin";
 type InfoCards = Record<InfoKind, boolean>;
 const ALL_CARDS: InfoCards = { new_app: true, watch: true, quota: true, caps: true, plugin: true };
@@ -20,11 +24,13 @@ const ALL_CARDS: InfoCards = { new_app: true, watch: true, quota: true, caps: tr
 // webview closed; it owns them, and this module shows and edits its copy
 interface HostPrefs {
   notifications: boolean;
+  prompts: boolean;
   tray_graph: boolean;
   info_cards: InfoCards;
 }
-const [showNotifications, setNotificationsSignal] = createSignal(true);
-const [notificationChange, setNotificationChange] = createSignal<"loading" | "idle" | "saving" | "failed">("loading");
+const [cardLevel, setCardLevelSignal] = createSignal<CardLevel>("all");
+const [cardLevelChange, setCardLevelChange] = createSignal<"loading" | "idle" | "saving" | "failed">("loading");
+const cardLevelBusy = () => cardLevelChange() === "loading" || cardLevelChange() === "saving";
 const [infoCards, setInfoCardsSignal] = createSignal<InfoCards>(ALL_CARDS);
 const [infoCardChange, setInfoCardChange] = createSignal<{ kind: InfoKind; status: "saving" | "failed" }>();
 const [trayGraph, setTrayGraphSignal] = createSignal(true);
@@ -40,22 +46,21 @@ const host = <T>(command: string, args?: Record<string, unknown>): Promise<T | u
   }
 };
 
-const setShowNotifications = async (enabled: boolean) => {
-  if (notificationChange() === "loading" || notificationChange() === "saving" || enabled === showNotifications()) return;
-  setNotificationChange("saving");
+const setCardLevel = async (level: CardLevel) => {
+  if (cardLevelBusy() || level === cardLevel()) return;
+  setCardLevelChange("saving");
   try {
-    await invoke<void>("set_notifications_enabled", { enabled });
+    await invoke<void>("set_card_level", { level });
     batch(() => {
-      setNotificationsSignal(enabled);
-      setNotificationChange("idle");
+      setCardLevelSignal(level);
+      setCardLevelChange("idle");
     });
   } catch {
-    setNotificationChange("failed");
+    setCardLevelChange("failed");
   }
 };
 const setInfoCard = async (kind: InfoKind, enabled: boolean) => {
-  const masterStatus = notificationChange();
-  if (!showNotifications() || masterStatus === "loading" || masterStatus === "saving" ||
+  if (cardLevel() !== "all" || cardLevelBusy() ||
       infoCardChange()?.status === "saving" || enabled === infoCards()[kind]) return;
   // The host updates the entire map. Base each change on confirmed values and
   // finish it before accepting a write for another category.
@@ -103,15 +108,15 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
   if (prefs === undefined) return;
   const migrationWrites: Promise<unknown>[] = [];
   if (prefs) {
-    setNotificationsSignal(prefs.notifications);
+    setCardLevelSignal(prefs.prompts === false ? "off" : prefs.notifications ? "all" : "questions");
     setInfoCardsSignal({ ...ALL_CARDS, ...prefs.info_cards });
     setTrayGraphSignal(prefs.tray_graph);
   } else {
     // the host has saved nothing yet: carry over what an older version kept here
     const notifications = legacy("settings.notifications");
-    if (typeof notifications === "boolean") {
-      setNotificationsSignal(notifications);
-      migrationWrites.push(host("set_notifications_enabled", { enabled: notifications }));
+    if (notifications === false) {
+      setCardLevelSignal("questions");
+      migrationWrites.push(host("set_card_level", { level: "questions" }));
     }
     const cards = legacy("settings.infoCards");
     if (cards && typeof cards === "object") {
@@ -129,17 +134,19 @@ void host<HostPrefs | null>("host_prefs").then((prefs) => {
   }
   return Promise.all(migrationWrites);
 }).finally(() => {
-  setNotificationChange("idle");
+  setCardLevelChange("idle");
   if (trayGraphChange() === "loading") setTrayGraphChange("idle");
 });
-
+/// follow a level chosen from the tray
+export const initCardLevel = () => listen<CardLevel>("card-level", ({ payload }) => setCardLevelSignal(payload));
 
 export {
   rateUnits,
   setRateUnits,
-  showNotifications,
-  setShowNotifications,
-  notificationChange,
+  cardLevel,
+  setCardLevel,
+  cardLevelBusy,
+  cardLevelChange,
   infoCards,
   infoCardChange,
   setInfoCard,

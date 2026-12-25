@@ -9,6 +9,7 @@ import {
   promptHost,
   visibleDecisionPrompts,
 } from "../lib/alerts";
+import { essentialWarning, isEssential } from "../lib/essential";
 import type { RuleOptions } from "../lib/rules";
 import { AppIcon } from "./AppIcon";
 import { Icon } from "./Icon";
@@ -29,6 +30,21 @@ type PromptCards = { decisions: Alert[]; info: InfoCard[]; error: string | null 
 
 function destination(remote: Extract<AlertKind, { kind: "new_app" }>["remote"]): string {
   return remote ? `${remote.addr}:${remote.port}` : "Network access";
+}
+
+/// the way from any card to the control that quiets them all
+function QuietButton() {
+  return (
+    <button
+      class="iconbtn"
+      type="button"
+      aria-label="Choose which alerts show"
+      title="Choose which alerts show"
+      onClick={() => void invoke("open_alerts").catch(() => undefined)}
+    >
+      <Icon name="bell" />
+    </button>
+  );
 }
 
 function TimedInfoCard(props: { card: InfoCard; onDismiss: (id: number) => void }) {
@@ -56,6 +72,7 @@ function TimedInfoCard(props: { card: InfoCard; onDismiss: (id: number) => void 
       <header>
         <span class="prompt-mark"><Icon name="shield" /></span>
         <span><b>{props.card.title}</b></span>
+        <QuietButton />
         <button class="iconbtn" type="button" aria-label={`Dismiss ${props.card.title}`} onClick={dismiss}>
           <Icon name="x" />
         </button>
@@ -79,6 +96,8 @@ export function ConnectionPrompt() {
   const [error, setError] = createSignal<{ id: number; message: string }>();
   // cards render by slot, so each answer's choices are kept by alert id
   const [answers, setAnswers] = createSignal<Record<number, Answer>>({});
+  // cards on which Block was pressed once for a part of windows
+  const [warned, setWarned] = createSignal<Set<number>>(new Set());
   const answerFor = (id: number): Answer => answers()[id] ?? { host: false };
   const choose = (id: number, change: Partial<Answer>) =>
     setAnswers((current) => ({ ...current, [id]: { ...(current[id] ?? { host: false }), ...change } }));
@@ -187,6 +206,11 @@ export function ConnectionPrompt() {
 
   const decide = async (alert: Alert, action: "allow" | "block") => {
     if (isBusy(alert.id)) return;
+    const { app } = alert.kind as Extract<AlertKind, { kind: "new_app" }>;
+    if (action === "block" && isEssential(app) && !answerFor(alert.id).host && !warned().has(alert.id)) {
+      setWarned((current) => new Set(current).add(alert.id));
+      return;
+    }
     setBusy((current) => new Set(current).add(alert.id));
     setError(undefined);
     try {
@@ -246,6 +270,7 @@ export function ConnectionPrompt() {
               <header>
                 <span class="prompt-mark"><Icon name="shield" /></span>
                 <span><b>New network connection</b><small>Choose how Iris should handle this application</small></span>
+                <QuietButton />
                 <button class="iconbtn" aria-label="dismiss" onClick={() => setDecisionAside(alert().id)}>
                   <Icon name="x" />
                 </button>
@@ -259,38 +284,45 @@ export function ConnectionPrompt() {
                 <span><small>Protocol</small><b>{application().remote?.protocol.toUpperCase() ?? "Unknown"}</b></span>
                 <span><small>Direction</small><b>{application().direction ?? "outbound"}</b></span>
               </div>
-              <div class="prompt-options">
-                <Show when={promptHost(alert())}>
-                  {(host) => (
-                    <div class="seg" role="group" aria-label="applies to">
-                      <button classList={{ on: !answerFor(alert().id).host }} aria-pressed={!answerFor(alert().id).host} onClick={() => choose(alert().id, { host: false })}>
-                        Any host
-                      </button>
-                      <button classList={{ on: answerFor(alert().id).host, "prompt-host": true }} aria-pressed={answerFor(alert().id).host} title={host()} onClick={() => choose(alert().id, { host: true })}>
-                        {host()}
-                      </button>
-                    </div>
-                  )}
-                </Show>
-                <div class="seg" role="group" aria-label="duration">
-                  <For each={DURATIONS}>
-                    {(duration) => (
-                      <button
-                        classList={{ on: answerFor(alert().id).minutes === duration.minutes }}
-                        aria-pressed={answerFor(alert().id).minutes === duration.minutes}
-                        onClick={() => choose(alert().id, { minutes: duration.minutes })}
-                      >
-                        {duration.label}
-                      </button>
+              <Show
+                when={!warned().has(alert().id)}
+                fallback={<p class="prompt-warning" role="alert">{essentialWarning(application().app)}</p>}
+              >
+                <div class="prompt-options">
+                  <Show when={promptHost(alert())}>
+                    {(host) => (
+                      <div class="seg" role="group" aria-label="applies to">
+                        <button classList={{ on: !answerFor(alert().id).host }} aria-pressed={!answerFor(alert().id).host} onClick={() => choose(alert().id, { host: false })}>
+                          Any host
+                        </button>
+                        <button classList={{ on: answerFor(alert().id).host, "prompt-host": true }} aria-pressed={answerFor(alert().id).host} title={host()} onClick={() => choose(alert().id, { host: true })}>
+                          {host()}
+                        </button>
+                      </div>
                     )}
-                  </For>
+                  </Show>
+                  <div class="seg" role="group" aria-label="duration">
+                    <For each={DURATIONS}>
+                      {(duration) => (
+                        <button
+                          classList={{ on: answerFor(alert().id).minutes === duration.minutes }}
+                          aria-pressed={answerFor(alert().id).minutes === duration.minutes}
+                          onClick={() => choose(alert().id, { minutes: duration.minutes })}
+                        >
+                          {duration.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
                 </div>
-              </div>
+              </Show>
               <Show when={error()?.id === alert().id}>
                 <div class="prompt-error" role="alert">{error()?.message}</div>
               </Show>
               <footer>
-                <button class="prompt-btn block" disabled={isBusy(alert().id)} onClick={() => decide(alert(), "block")}>Block</button>
+                <button class="prompt-btn block" disabled={isBusy(alert().id)} onClick={() => decide(alert(), "block")}>
+                  {warned().has(alert().id) ? "Block anyway" : "Block"}
+                </button>
                 <button class="prompt-btn allow" disabled={isBusy(alert().id)} onClick={() => decide(alert(), "allow")}>
                   {isBusy(alert().id) ? "Applying…" : "Allow"}
                 </button>

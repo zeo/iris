@@ -4,10 +4,10 @@
 //! layer. filters are keyed by the app-id blob WFP derives from the exe path.
 //!
 //! the byte-blob lifetime is the classic hazard here: the blob returned by
-//! FwpmGetAppIdFromFileName0 must stay alive across FwpmFilterAdd0, so it is
-//! freed only after the add returns.
+//! FwpmGetAppIdFromFileName0 must stay alive across FwpmFilterAdd0, so
+//! `AppIdBlob` owns it until every add that uses it has returned.
 
-use iris_core::{Direction, EngineError, EngineResult, Protocol, RuleAction, RuleScope};
+use iris_core::{Direction, EngineError, EngineResult, PortRange, Protocol, RuleAction, RuleScope};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::ptr;
@@ -24,8 +24,9 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
-    FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_FILTER_ENUM_OVERLAPPING,
+    FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED,
+    FWP_FILTER_ENUM_OVERLAPPING,
     FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE,
     FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
     FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
@@ -47,6 +48,21 @@ const IRIS_SUBLAYER: GUID = GUID::from_values(
     0x4d5b,
     [0xa1, 0x77, 0x3c, 0x88, 0x12, 0x44, 0x9e, 0x02],
 );
+
+/// the service that owns the provider. BFE disables a provider's filters at
+/// boot once its service is gone, so an engine removed without a cleanup cannot
+/// keep blocking past a restart
+/// see: FWPM_FILTER_FLAG_DISABLED, learn.microsoft.com/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_filter0
+const PROVIDER_SERVICE: &str = "IrisEngine";
+
+const LAYERS: [GUID; 4] = [
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+];
+
+const FILTER_NOT_FOUND: u32 = 0x8032_0003;
 
 /// filter weights inside iris's sublayer. WFP evaluates the highest weight
 /// first and stops at the first permit or block, so a per-app decision must
@@ -144,12 +160,14 @@ impl Wfp {
     unsafe fn ensure_objects(&mut self) -> EngineResult<()> {
         const ALREADY_EXISTS: u32 = 0x8032_0009;
         let mut name = wide("Iris");
+        let mut service = wide(PROVIDER_SERVICE);
         let mut provider: FWPM_PROVIDER0 = std::mem::zeroed();
         provider.providerKey = IRIS_PROVIDER;
         provider.displayData = FWPM_DISPLAY_DATA0 {
             name: PWSTR(name.as_mut_ptr()),
             description: PWSTR(name.as_mut_ptr()),
         };
+        provider.serviceName = PWSTR(service.as_mut_ptr());
         // FWP_E_ALREADY_EXISTS is fine on a warm start
         provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
         let rc = FwpmProviderAdd0(self.engine, &provider, None);
@@ -183,7 +201,9 @@ impl Wfp {
     /// old run's filters enforcing and piles up duplicates on every restart.
     pub fn reset(&mut self) -> EngineResult<()> {
         unsafe {
-            self.clear_filters();
+            if let Err(error) = self.clear_filters() {
+                tracing::warn!("{error}");
+            }
             self.ask_filters.clear();
             self.lockdown_filters.clear();
             self.rule_blocks.clear();
@@ -191,6 +211,8 @@ impl Wfp {
             // now that the sublayer is empty this succeeds; a fresh install
             // reports FWP_E_SUBLAYER_NOT_FOUND, which ensure_objects then fixes
             let _ = FwpmSubLayerDeleteByKey0(self.engine, &IRIS_SUBLAYER);
+            // a provider added by 0.3.0 or older does not name the service
+            let _ = FwpmProviderDeleteByKey0(self.engine, &IRIS_PROVIDER);
             self.ensure_objects()
         }
     }
@@ -203,7 +225,7 @@ impl Wfp {
         const PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
         unsafe {
             self.events = None;
-            self.clear_filters();
+            self.clear_filters()?;
             self.ask_filters.clear();
             self.lockdown_filters.clear();
             self.rule_blocks.clear();
@@ -222,44 +244,47 @@ impl Wfp {
 
     /// enumerate and delete every filter iris owns. we only ever add at the four
     /// ALE connect / recv-accept layers, so enumerating those by our provider key
-    /// covers all of them.
-    ///
-    /// persistent filters from a previous run are included by default; the enum
-    /// template's flags field stays zero for that reason.
-    unsafe fn clear_filters(&self) {
-        const LAYERS: [GUID; 4] = [
-            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-        ];
+    /// covers all of them. one that will not go does not stop the rest, and the
+    /// first failure is reported after every filter has been tried
+    unsafe fn clear_filters(&self) -> EngineResult<()> {
+        let mut failure = None;
+        let mut failed = |what: &str, rc: u32| {
+            failure.get_or_insert_with(|| EngineError::Os(format!("{what} failed: {rc:#x}")));
+        };
         for layer in LAYERS {
             let mut provider_key = IRIS_PROVIDER;
             let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = std::mem::zeroed();
             template.providerKey = &mut provider_key;
             template.layerKey = layer;
             template.enumType = FWP_FILTER_ENUM_OVERLAPPING;
+            // persistent filters are always listed, but ones BFE disabled at
+            // boot are left out unless asked for
+            template.flags = FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
             template.actionMask = 0xFFFF_FFFF;
 
             let mut enum_handle = HANDLE::default();
-            if !ok(FwpmFilterCreateEnumHandle0(
-                self.engine,
-                Some(&template),
-                &mut enum_handle,
-            )) {
+            let rc = FwpmFilterCreateEnumHandle0(self.engine, Some(&template), &mut enum_handle);
+            if !ok(rc) {
+                failed("FwpmFilterCreateEnumHandle0", rc);
                 continue;
             }
             loop {
                 let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
                 let mut returned: u32 = 0;
                 let rc = FwpmFilterEnum0(self.engine, enum_handle, 64, &mut entries, &mut returned);
-                if !ok(rc) || returned == 0 || entries.is_null() {
+                if !ok(rc) {
+                    failed("FwpmFilterEnum0", rc);
                     break;
                 }
-                let slice = std::slice::from_raw_parts(entries, returned as usize);
-                for &f in slice {
+                if entries.is_null() {
+                    break;
+                }
+                for &f in std::slice::from_raw_parts(entries, returned as usize) {
                     if !f.is_null() {
-                        let _ = FwpmFilterDeleteById0(self.engine, (*f).filterId);
+                        let rc = FwpmFilterDeleteById0(self.engine, (*f).filterId);
+                        if !ok(rc) && rc != FILTER_NOT_FOUND {
+                            failed("FwpmFilterDeleteById0", rc);
+                        }
                     }
                 }
                 FwpmFreeMemory0(&mut (entries as *mut core::ffi::c_void));
@@ -269,6 +294,7 @@ impl Wfp {
             }
             let _ = FwpmFilterDestroyEnumHandle0(self.engine, enum_handle);
         }
+        failure.map_or(Ok(()), Err)
     }
 
     fn layers(direction: Direction) -> [GUID; 2] {
@@ -315,13 +341,7 @@ impl Wfp {
         rule_weight: &u64,
     ) -> EngineResult<Vec<u64>> {
         unsafe {
-            let file = wide(path);
-            let mut app_id: *mut FWP_BYTE_BLOB = ptr::null_mut();
-            let rc = FwpmGetAppIdFromFileName0(PCWSTR(file.as_ptr()), &mut app_id);
-            if !ok(rc) || app_id.is_null() {
-                return Err(app_id_error(path, rc));
-            }
-
+            let app = AppIdBlob::of(path)?;
             let action_type = match action {
                 RuleAction::Block => FWP_ACTION_BLOCK,
                 RuleAction::Allow => FWP_ACTION_PERMIT,
@@ -331,70 +351,75 @@ impl Wfp {
             // until every add that references them has returned
             let mut values = ScopeValues::default();
             let mut ids = Vec::with_capacity(2);
-            let mut result = Ok(());
             for (layer, v6) in Self::layers(direction).into_iter().zip([false, true]) {
                 if scope.remote.is_some_and(|remote| remote.addr.is_ipv6() != v6) {
                     continue;
                 }
-                let mut conditions = vec![app_condition(app_id)];
+                let mut conditions = vec![app.condition()];
                 if action == RuleAction::Block {
                     conditions.push(non_loopback_condition());
                 }
                 conditions.extend(scope_conditions(scope, &mut values));
-
-                let mut name = wide("Iris rule");
-                let mut filter: FWPM_FILTER0 = std::mem::zeroed();
-                filter.displayData = FWPM_DISPLAY_DATA0 {
-                    name: PWSTR(name.as_mut_ptr()),
-                    description: PWSTR(name.as_mut_ptr()),
-                };
-                filter.providerKey = &IRIS_PROVIDER as *const _ as *mut _;
-                filter.layerKey = layer;
-                filter.subLayerKey = IRIS_SUBLAYER;
-                filter.weight = weight(rule_weight);
                 // survive an ungraceful engine exit; the next startup wipes and
                 // re-applies from the rules file either way
-                filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
-                filter.numFilterConditions = conditions.len() as u32;
-                filter.filterCondition = conditions.as_mut_ptr();
-                filter.action = FWPM_ACTION0 {
-                    r#type: action_type,
-                    Anonymous: std::mem::zeroed(),
-                };
-
-                let mut id: u64 = 0;
-                let rc = FwpmFilterAdd0(self.engine, &filter, None, Some(&mut id));
-                if ok(rc) {
-                    ids.push(id);
-                } else {
-                    result = Err(EngineError::Os(format!("FwpmFilterAdd0 failed: {rc:#x}")));
-                    break;
+                match self.add_filter(layer, "Iris rule", action_type, &mut conditions, rule_weight) {
+                    Ok(id) => ids.push(id),
+                    Err(error) => {
+                        for id in &ids {
+                            let _ = FwpmFilterDeleteById0(self.engine, *id);
+                        }
+                        return Err(error);
+                    }
                 }
-            }
-
-            // free the blob only after every add that referenced it has returned
-            FwpmFreeMemory0(&mut (app_id as *mut core::ffi::c_void));
-
-            if result.is_err() {
-                for id in &ids {
-                    let _ = FwpmFilterDeleteById0(self.engine, *id);
-                }
-                return result.map(|_| Vec::new());
             }
             Ok(ids)
         }
     }
 
+    /// add one persistent filter in iris's sublayer
+    unsafe fn add_filter(
+        &self,
+        layer: GUID,
+        label: &str,
+        action: FWP_ACTION_TYPE,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+        filter_weight: &u64,
+    ) -> EngineResult<u64> {
+        let mut name = wide(label);
+        let mut filter: FWPM_FILTER0 = std::mem::zeroed();
+        filter.displayData = FWPM_DISPLAY_DATA0 {
+            name: PWSTR(name.as_mut_ptr()),
+            description: PWSTR(name.as_mut_ptr()),
+        };
+        filter.providerKey = &IRIS_PROVIDER as *const _ as *mut _;
+        filter.layerKey = layer;
+        filter.subLayerKey = IRIS_SUBLAYER;
+        filter.weight = weight(filter_weight);
+        filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        filter.numFilterConditions = conditions.len() as u32;
+        filter.filterCondition = conditions.as_mut_ptr();
+        filter.action = FWPM_ACTION0 {
+            r#type: action,
+            Anonymous: std::mem::zeroed(),
+        };
+        let mut id: u64 = 0;
+        let rc = FwpmFilterAdd0(self.engine, &filter, None, Some(&mut id));
+        if ok(rc) {
+            Ok(id)
+        } else {
+            Err(EngineError::Os(format!("could not add the {label} filter: {rc:#x}")))
+        }
+    }
+
     /// remove the filters backing a rule
     pub fn remove(&mut self, filter_ids: &[u64]) -> EngineResult<()> {
-        // already gone is the outcome the caller wants, and a retry after a
-        // partial failure meets the filters that did go
-        const FILTER_NOT_FOUND: u32 = 0x8032_0003;
         unsafe {
             for id in filter_ids {
                 // a delete that fails silently leaves the filter enforcing in
                 // BFE while the rules file says otherwise; surface it so the
                 // caller can report and retry instead of trusting a lie
+                // already gone is the outcome the caller wants, and a retry
+                // after a partial failure meets the filters that did go
                 let rc = FwpmFilterDeleteById0(self.engine, *id);
                 if !ok(rc) && rc != FILTER_NOT_FOUND {
                     return Err(EngineError::Os(format!(
@@ -456,6 +481,7 @@ impl Wfp {
     /// on every start, and an explicit block rule still outranks them because
     /// WFP takes the first block within a sublayer at equal weight.
     pub fn trust_apps(&mut self, paths: &[String]) {
+        self.trust_essentials();
         let mut seeded = 0usize;
         for path in paths {
             for direction in [Direction::Outbound, Direction::Inbound] {
@@ -481,6 +507,52 @@ impl Wfp {
             offered = paths.len(),
             "pre-trusted already-accepted applications"
         );
+    }
+
+    /// permit what windows itself needs to stay online: every essential
+    /// component outbound, and inbound only the address and router replies that
+    /// arrive unasked. weighted like seeded trust, so a user's block still wins
+    fn trust_essentials(&mut self) {
+        let udp_from = |port| RuleScope {
+            remote: None,
+            ports: Some(PortRange { start: port, end: port }),
+            protocol: Some(Protocol::Udp),
+        };
+        for path in crate::essential::paths() {
+            let mut scopes = vec![(Direction::Outbound, RuleScope::default())];
+            if path.ends_with("svchost.exe") {
+                // dhcp and dhcpv6 servers
+                scopes.extend([67, 547].map(|port| (Direction::Inbound, udp_from(port))));
+            }
+            for (direction, scope) in scopes {
+                match self.apply_weighted(&path, direction, RuleAction::Allow, &scope, &WEIGHT_SEEDED_TRUST) {
+                    Ok(ids) => self.trusted_filters.extend(ids),
+                    Err(error) => tracing::warn!(app = %path, "could not keep it online: {error}"),
+                }
+            }
+        }
+        if let Err(error) = self.permit_icmpv6() {
+            tracing::warn!("could not permit inbound ICMPv6: {error}");
+        }
+    }
+
+    /// ipv6 finds its router and neighbors over inbound ICMPv6, which the
+    /// kernel receives
+    fn permit_icmpv6(&mut self) -> EngineResult<()> {
+        const ICMPV6: u8 = 58;
+        let app = AppIdBlob::of(crate::essential::KERNEL)?;
+        let mut conditions = [app.condition(), protocol_condition(ICMPV6)];
+        let id = unsafe {
+            self.add_filter(
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                "Iris rule",
+                FWP_ACTION_PERMIT,
+                &mut conditions,
+                &WEIGHT_SEEDED_TRUST,
+            )?
+        };
+        self.trusted_filters.push(id);
+        Ok(())
     }
 
     /// switch ask-before-connect on or off.
@@ -584,31 +656,7 @@ impl Wfp {
         label: &str,
         filter_weight: &u64,
     ) -> EngineResult<u64> {
-        let mut conditions = vec![non_loopback_condition()];
-        let mut name = wide(label);
-        let mut filter: FWPM_FILTER0 = std::mem::zeroed();
-        filter.displayData = FWPM_DISPLAY_DATA0 {
-            name: PWSTR(name.as_mut_ptr()),
-            description: PWSTR(name.as_mut_ptr()),
-        };
-        filter.providerKey = &IRIS_PROVIDER as *const _ as *mut _;
-        filter.layerKey = layer;
-        filter.subLayerKey = IRIS_SUBLAYER;
-        filter.weight = weight(filter_weight);
-        filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
-        filter.numFilterConditions = conditions.len() as u32;
-        filter.filterCondition = conditions.as_mut_ptr();
-        filter.action = FWPM_ACTION0 {
-            r#type: FWP_ACTION_BLOCK,
-            Anonymous: std::mem::zeroed(),
-        };
-        let mut id: u64 = 0;
-        let rc = FwpmFilterAdd0(self.engine, &filter, None, Some(&mut id));
-        if ok(rc) {
-            Ok(id)
-        } else {
-            Err(EngineError::Os(format!("could not add {label} filter: {rc:#x}")))
-        }
+        self.add_filter(layer, label, FWP_ACTION_BLOCK, &mut [non_loopback_condition()], filter_weight)
     }
 
     /// the stream of connections ask mode denied, taken once by the service
@@ -647,16 +695,53 @@ fn app_id_error(path: &str, code: u32) -> EngineError {
     }
 }
 
-fn app_condition(app_id: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
-    FWPM_FILTER_CONDITION0 {
-        fieldKey: FWPM_CONDITION_ALE_APP_ID,
-        matchType: FWP_MATCH_EQUAL,
-        conditionValue: FWP_CONDITION_VALUE0 {
-            r#type: FWP_BYTE_BLOB_TYPE,
-            Anonymous: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0 {
-                byteBlob: app_id,
+/// the app id a filter matches on, owned so it outlives the adds that point at it
+struct AppIdBlob {
+    blob: *mut FWP_BYTE_BLOB,
+    /// backing storage when iris built the blob itself
+    system: Option<(Box<FWP_BYTE_BLOB>, Vec<u16>)>,
+}
+
+impl AppIdBlob {
+    fn of(path: &str) -> EngineResult<AppIdBlob> {
+        // the kernel has no image file for BFE to derive an id from; it goes by
+        // this bare name, capital included
+        if path.eq_ignore_ascii_case("system") {
+            let mut name = wide("System");
+            let mut blob = Box::new(FWP_BYTE_BLOB {
+                size: (name.len() * 2) as u32,
+                data: name.as_mut_ptr().cast(),
+            });
+            return Ok(AppIdBlob { blob: &mut *blob, system: Some((blob, name)) });
+        }
+        let file = wide(path);
+        let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
+        let rc = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(file.as_ptr()), &mut blob) };
+        if !ok(rc) || blob.is_null() {
+            return Err(app_id_error(path, rc));
+        }
+        Ok(AppIdBlob { blob, system: None })
+    }
+
+    fn condition(&self) -> FWPM_FILTER_CONDITION0 {
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_BYTE_BLOB_TYPE,
+                Anonymous: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0 {
+                    byteBlob: self.blob,
+                },
             },
-        },
+        }
+    }
+}
+
+impl Drop for AppIdBlob {
+    fn drop(&mut self) {
+        if self.system.is_none() {
+            unsafe { FwpmFreeMemory0(&mut self.blob.cast()) };
+        }
     }
 }
 
@@ -739,21 +824,25 @@ fn scope_conditions(scope: &RuleScope, values: &mut ScopeValues) -> Vec<FWPM_FIL
         conditions.push(condition);
     }
     if let Some(protocol) = scope.protocol {
-        conditions.push(FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_PROTOCOL,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: Value {
-                    uint8: match protocol {
-                        Protocol::Tcp => 6,
-                        Protocol::Udp => 17,
-                    },
-                },
-            },
-        });
+        conditions.push(protocol_condition(match protocol {
+            Protocol::Tcp => 6,
+            Protocol::Udp => 17,
+        }));
     }
     conditions
+}
+
+fn protocol_condition(protocol: u8) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0 {
+                uint8: protocol,
+            },
+        },
+    }
 }
 
 fn non_loopback_condition() -> FWPM_FILTER_CONDITION0 {
@@ -782,6 +871,7 @@ impl Drop for Wfp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmProviderGetByKey0;
 
     #[test]
     fn block_exception_matches_only_non_loopback_traffic() {
@@ -892,5 +982,71 @@ mod tests {
             app_id_error("c:\\private\\app.exe", 5),
             EngineError::Os(_)
         ));
+    }
+
+    /// every filter under iris's provider, with whether it permits
+    fn iris_filters(wfp: &Wfp) -> Vec<bool> {
+        let mut found = Vec::new();
+        for layer in LAYERS {
+            unsafe {
+                let mut provider_key = IRIS_PROVIDER;
+                let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = std::mem::zeroed();
+                template.providerKey = &mut provider_key;
+                template.layerKey = layer;
+                template.enumType = FWP_FILTER_ENUM_OVERLAPPING;
+                template.flags = FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
+                template.actionMask = 0xFFFF_FFFF;
+                let mut handle = HANDLE::default();
+                assert!(ok(FwpmFilterCreateEnumHandle0(wfp.engine, Some(&template), &mut handle)));
+                let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
+                let mut returned = 0;
+                assert!(ok(FwpmFilterEnum0(wfp.engine, handle, 1024, &mut entries, &mut returned)));
+                if !entries.is_null() {
+                    let filters = std::slice::from_raw_parts(entries, returned as usize);
+                    found.extend(filters.iter().map(|filter| (**filter).action.r#type == FWP_ACTION_PERMIT));
+                    FwpmFreeMemory0(&mut entries.cast());
+                }
+                let _ = FwpmFilterDestroyEnumHandle0(wfp.engine, handle);
+            }
+        }
+        found
+    }
+
+    /// writes to the machine's own firewall, so it stays ignored everywhere but
+    /// the disposable ci runner, which asks for it by name. it never adds a
+    /// block, since that would cut the runner off
+    #[test]
+    #[ignore = "changes the real firewall; ci runs it on a throwaway machine"]
+    fn the_real_firewall_is_left_as_it_was_found() {
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"), "only for a throwaway ci machine");
+        let mut wfp = Wfp::open().unwrap();
+        wfp.reset().unwrap();
+        unsafe {
+            let mut provider: *mut FWPM_PROVIDER0 = ptr::null_mut();
+            assert!(ok(FwpmProviderGetByKey0(wfp.engine, &IRIS_PROVIDER, &mut provider)));
+            assert_eq!((*provider).serviceName.to_string().unwrap(), PROVIDER_SERVICE);
+            FwpmFreeMemory0(&mut provider.cast());
+        }
+
+        let own = std::env::current_exe().unwrap();
+        for path in ["system", &own.to_string_lossy()] {
+            wfp.apply(path, Direction::Outbound, RuleAction::Allow, &RuleScope::default()).unwrap();
+        }
+        wfp.trust_apps(&[]);
+        // two address families for each of: the two rules, three essentials
+        // outbound and two dhcp replies, then the one icmpv6 permit
+        let filters = iris_filters(&wfp);
+        assert_eq!(filters.len(), 2 * (2 + 3 + 2) + 1);
+        assert!(filters.iter().all(|permits| *permits));
+        drop(wfp);
+
+        // a second session, as an uninstall after a crash would be
+        let mut wfp = Wfp::open().unwrap();
+        wfp.remove_everything().unwrap();
+        assert!(iris_filters(&wfp).is_empty());
+        unsafe {
+            let mut provider: *mut FWPM_PROVIDER0 = ptr::null_mut();
+            assert!(!ok(FwpmProviderGetByKey0(wfp.engine, &IRIS_PROVIDER, &mut provider)));
+        }
     }
 }

@@ -83,6 +83,8 @@ jobs:
         run: ./tests/idle/iris.ps1
       - name: test
         run: cargo test --locked
+      - name: test against the real firewall and a signed program
+        run: cargo test --locked -p iris-platform-win -- --ignored
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 

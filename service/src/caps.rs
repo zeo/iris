@@ -82,6 +82,15 @@ impl CapStore {
         self.backend.release_downloads();
     }
 
+    /// lift every cap in force, keeping the saved ones for the next start
+    #[cfg(windows)]
+    pub fn lift(&mut self) -> anyhow::Result<()> {
+        if self.caps.is_empty() && self.throttles.is_empty() {
+            return Ok(());
+        }
+        self.backend.clear()
+    }
+
     /// cap an app's upload and download, lifting each with none. returns the
     /// mark its flows must now carry, if the platform uses one
     pub fn set(

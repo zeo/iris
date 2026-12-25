@@ -254,7 +254,7 @@ fn plugin_uid() -> EngineResult<u32> {
     Ok(unsafe { (*pw).pw_uid })
 }
 
-fn remove_table() {
+pub(crate) fn remove_table() {
     let _ = Command::new("nft")
         .args(["delete", "table", "inet", TABLE])
         .output();

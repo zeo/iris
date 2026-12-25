@@ -398,7 +398,9 @@ pub fn snoozed() -> bool {
 /// decisions that queued meanwhile
 pub fn set_snoozed(app: &ceri::AppHandle, snoozed: bool) {
     let state = &*STATE;
-    state.snoozed.store(snoozed, Ordering::Release);
+    if state.snoozed.swap(snoozed, Ordering::AcqRel) == snoozed {
+        return;
+    }
     if snoozed {
         state
             .info

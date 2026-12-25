@@ -617,7 +617,9 @@ html {
 }
 .connection-prompt > header {
   display: grid;
-  grid-template-columns: 30px 1fr 24px;
+  grid-template-columns: 30px 1fr;
+  grid-auto-flow: column;
+  grid-auto-columns: 24px;
   align-items: center;
   gap: var(--s2);
   padding: 0 var(--s3);
@@ -728,6 +730,13 @@ html {
   gap: var(--s2);
   min-width: 0;
   padding: var(--s2) var(--s4) var(--s3);
+}
+.prompt-warning {
+  margin: 0;
+  padding: var(--s2) var(--s4);
+  color: var(--text-2);
+  font-size: var(--fz-sm);
+  line-height: 1.3;
 }
 .prompt-options .seg {
   min-width: 0;
@@ -1647,6 +1656,44 @@ html {
   display: flex;
   align-items: center;
   gap: var(--s2);
+}
+
+.dialog-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 0.5);
+}
+.dialog {
+  width: min(420px, calc(100vw - 48px));
+  border: 1px solid var(--line2);
+  border-radius: var(--r-lg);
+  background: var(--plate);
+  box-shadow: var(--e1);
+  animation: rise var(--t-slow) var(--spring-soft);
+}
+.dialog h3,
+.dialog p {
+  margin: 0;
+  padding: var(--s4) var(--s4) 0;
+}
+.dialog h3 {
+  font-size: var(--fz-h);
+  font-weight: 600;
+}
+.dialog p {
+  padding-top: var(--s2);
+  color: var(--text-2);
+  font-size: var(--fz-ui);
+  line-height: 1.45;
+}
+.dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s2);
+  padding: var(--s4);
 }
 
 /* stat tiles */

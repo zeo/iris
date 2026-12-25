@@ -2,6 +2,7 @@ import { createMemo, createResource, createSignal, For, Index, onMount, Show } f
 import { visibleClock } from "../lib/visibleClock";
 import { Icon } from "../components/Icon";
 import { AppIcon } from "../components/AppIcon";
+import { CardLevelRow } from "../components/CardLevel";
 import {
   ackAlert,
   ackAll,
@@ -113,7 +114,7 @@ export function Alerts() {
     setDeciding((current) => new Set(current).add(alert.id));
     setDecisionError("");
     try {
-      await decideAlert(alert.id, action);
+      await decideAlert(alert, action);
     } catch (reason) {
       setDecisionError(String(reason));
     } finally {
@@ -223,6 +224,8 @@ export function Alerts() {
           </button>
         </div>
       </div>
+
+      <CardLevelRow />
 
       <Show
         when={filter() !== "blocks" && list().length > 0}

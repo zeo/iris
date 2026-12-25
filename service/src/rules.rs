@@ -78,10 +78,22 @@ pub struct RuleStore {
     unsettled: bool,
     caps: crate::caps::CapStore,
     quotas: crate::quota::QuotaBook,
+    /// whether a verified signature answers for an app nobody decided about
+    trust_signed: bool,
     /// woken once the verdict workers have stayed gone, so the engine exits
     /// and its host restarts it
     #[cfg(target_os = "linux")]
     enforcement_lost: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// the label on the block a spent data quota puts in force
+pub const QUOTA_LABEL: &str = "Data quota";
+/// what the label of a rule iris made for a signed app starts with, before the
+/// signer's name
+pub const SIGNED_LABEL: &str = "Signed by ";
+
+fn signed_path(rules: &Path) -> PathBuf {
+    rules.with_file_name("signed.json")
 }
 
 fn mode_path(rules: &Path) -> PathBuf {
@@ -259,6 +271,7 @@ impl RuleStore {
             unsettled: false,
             caps: open_caps(),
             quotas: open_quotas(),
+            trust_signed: false,
             #[cfg(target_os = "linux")]
             enforcement_lost: Default::default(),
         };
@@ -305,6 +318,47 @@ impl RuleStore {
         result
     }
 
+    pub fn trust_signed(&self) -> bool {
+        self.trust_signed
+    }
+
+    pub fn set_trust_signed(&mut self, trust: bool) -> anyhow::Result<()> {
+        write_atomic(&signed_path(&self.path), &serde_json::to_vec(&trust)?)?;
+        self.trust_signed = trust;
+        Ok(())
+    }
+
+    /// load the saved choice. one is made on the first start: on where iris is
+    /// new, off where it already ran, so an update never loosens a firewall
+    /// the user knows
+    #[cfg(has_platform)]
+    pub fn restore_trust_signed(&mut self, new_install: bool) {
+        let saved = std::fs::read_to_string(signed_path(&self.path))
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok());
+        match saved {
+            Some(trust) => self.trust_signed = trust,
+            None => {
+                if let Err(error) = self.set_trust_signed(new_install) {
+                    tracing::warn!("could not save how signed apps are treated: {error}");
+                }
+            }
+        }
+    }
+
+    /// take back the rules a signature made for `app`, now that its file no
+    /// longer carries that signature; its next connection asks
+    #[cfg(has_platform)]
+    pub fn drop_signed(&mut self, app: &AppId) -> anyhow::Result<()> {
+        let made: Vec<i64> = self
+            .rules
+            .iter()
+            .filter(|stored| stored.rule.app == *app && crate::recognize::is_signed_rule(&stored.rule))
+            .map(|stored| stored.id)
+            .collect();
+        made.into_iter().try_for_each(|id| self.remove(id).map(drop))
+    }
+
     pub fn caps(&self) -> Vec<iris_core::RateCap> {
         self.caps.list()
     }
@@ -348,10 +402,17 @@ impl RuleStore {
             .into_iter()
             .map(|reached| {
                 let blocks = reached.percent >= 100 && reached.limit.action == QuotaAction::Block;
-                if let Some(app) = reached.app.as_ref().filter(|_| blocks) {
-                    self.block_for_quota(app, reached.until_ms);
-                }
-                AlertKind::Watch { reason: WatchReason::Quota, app: reached.app.clone(), message: reached.message() }
+                let message = match reached.app.as_ref().filter(|_| blocks) {
+                    Some(app) if crate::is_essential(app.as_str()) => {
+                        format!("{} spent its quota but stays connected, because Windows needs it", app.file_name())
+                    }
+                    Some(app) => {
+                        self.block_for_quota(app, reached.until_ms);
+                        reached.message()
+                    }
+                    None => reached.message(),
+                };
+                AlertKind::Watch { reason: WatchReason::Quota, app: reached.app.clone(), message }
             })
             .collect();
         self.sync_throttles(now_ms);
@@ -382,7 +443,7 @@ impl RuleStore {
                 app: app.clone(),
                 direction,
                 action: RuleAction::Block,
-                label: Some("Data quota".into()),
+                label: Some(QUOTA_LABEL.into()),
                 scope: RuleScope { ports: Some(PortRange { start: 0, end: u16::MAX }), ..RuleScope::default() },
                 lifetime: RuleLifetime::Until { at_ms: until_ms },
                 profile: None,
@@ -410,6 +471,20 @@ impl RuleStore {
     #[cfg(windows)]
     pub fn release_download_caps(&mut self) {
         self.caps.release_downloads();
+    }
+
+    /// take every filter and cap out of force for good, keeping the saved
+    /// rules for the next start. the firewall is dropped with them, so upkeep
+    /// still running while the engine winds down cannot put a filter back
+    #[cfg(windows)]
+    pub fn release_enforcement(&mut self) -> anyhow::Result<()> {
+        let removed = match self.wfp.take() {
+            Some(mut wfp) => wfp.remove_everything(),
+            None => Ok(()),
+        };
+        let lifted = self.caps.lift();
+        removed?;
+        lifted
     }
 
     pub fn profile_state(&self) -> ProfileState {
@@ -901,6 +976,12 @@ mod fake {
             Ok(())
         }
 
+        #[cfg(windows)]
+        pub fn remove_everything(&mut self) -> EngineResult<()> {
+            self.live.clear();
+            Ok(())
+        }
+
         pub fn apply(
             &mut self,
             path: &str,
@@ -1339,6 +1420,58 @@ pub(crate) mod tests {
         assert!(store.observe_network(None).is_ok());
         assert!(!store.ask_mode());
         drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signed_apps_are_trusted_only_where_iris_is_new_until_the_user_says() {
+        let dir = scratch("trust-signed");
+        let mut store = open(&dir);
+        store.restore_trust_signed(false);
+        assert!(!store.trust_signed());
+        store.restore_trust_signed(true);
+        assert!(!store.trust_signed(), "the first start already settled it");
+        store.set_trust_signed(true).unwrap();
+        let mut store = open(&dir);
+        store.restore_trust_signed(false);
+        assert!(store.trust_signed());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = scratch("trust-signed-new");
+        let mut store = open(&dir);
+        store.restore_trust_signed(true);
+        assert!(store.trust_signed());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn losing_the_signature_takes_back_only_the_rule_it_made() {
+        let dir = scratch("drop-signed");
+        let mut store = open(&dir);
+        let signed = Some(format!("{SIGNED_LABEL}Example Ltd"));
+        store.add(Rule { label: signed.clone(), ..rule("/apps/chat") }).unwrap();
+        store.add(Rule { direction: Direction::Inbound, ..rule("/apps/chat") }).unwrap();
+        store.add(Rule { label: signed, ..rule("/apps/game") }).unwrap();
+        store.drop_signed(&AppId::from_path("/apps/chat")).unwrap();
+        let left: Vec<_> = store.list().into_iter().map(|stored| (stored.rule.app.0, stored.rule.direction)).collect();
+        assert_eq!(left, [("/apps/chat".into(), Direction::Inbound), ("/apps/game".into(), Direction::Outbound)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_goes_back_in_force_after_a_release_and_the_rules_stay_saved() {
+        let dir = scratch("release");
+        write_rules(&dir, &[(1, rule(r"C:\apps\editor.exe")), (2, rule(r"C:\apps\missing.exe"))]);
+        let mut store = open(&dir);
+        store.restore_mode().unwrap();
+        store.release_enforcement().unwrap();
+        store.tend(None, now_ms());
+        assert!(store.retry_deferred().is_err());
+        assert!(store.add(rule(r"C:\apps\chat.exe")).is_err());
+        assert!(!store.ask_mode());
+        drop(store);
+        assert_eq!(open(&dir).list().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

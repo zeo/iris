@@ -100,12 +100,18 @@ WantedBy=multi-user.target
     Ok(())
 }
 
-/// stop, disable, and remove the unit; leaves persistent state in place
+/// stop, disable, and remove the unit, then clear the network changes a killed
+/// engine leaves behind. a unit already gone does not stop the rest, so a
+/// half-finished uninstall can be run again. leaves saved rules in place
 pub fn uninstall() -> anyhow::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         anyhow::bail!("uninstalling the service requires root");
     }
-    run_ok(Command::new("systemctl").args(["disable", "--now", UNIT_NAME]))?;
+    let stopped = run_ok(Command::new("systemctl").args(["disable", "--now", UNIT_NAME]));
+    if std::path::Path::new(UNIT_PATH).exists() {
+        stopped?;
+    }
+    crate::platform::clear_network();
     remove_if_present(UNIT_PATH)?;
     remove_if_present(POLKIT_POLICY)?;
     remove_if_present(INSTALLED_ENGINE)?;

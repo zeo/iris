@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onMount, Show } from "solid-js";
 import { invoke } from "../lib/host";
+import { CardLevelRow } from "../components/CardLevel";
 import { Icon } from "../components/Icon";
 import { engine } from "../lib/engine";
 import { checkForUpdate, installUpdate, openUpdateReleases } from "../lib/updater";
@@ -9,9 +10,9 @@ import { GB, quota, setQuota } from "../lib/quota";
 import {
   rateUnits,
   setRateUnits,
-  setShowNotifications,
-  showNotifications,
-  notificationChange,
+  cardLevel,
+  cardLevelBusy,
+  cardLevelChange,
   infoCards,
   infoCardChange,
   setInfoCard,
@@ -48,20 +49,14 @@ const UNIT_OPTS: { id: RateUnits; label: string }[] = [
   { id: "bits", label: "bits/s" },
 ];
 
+// only windows verifies who signed a program; the UI and engine share a machine
+const signaturesSupported = navigator.userAgent.includes("Windows");
+
 type UpdateState =
   | { status: "idle" | "checking" | "current" | "check-error" | "releases-error" }
   | { status: "available" | "installing" | "install-error"; version: string };
 
 export function Settings() {
-  const notificationsBusy = () => notificationChange() === "loading" || notificationChange() === "saving";
-  const notificationsMessage = () => {
-    switch (notificationChange()) {
-      case "loading": return "Loading Info cards setting…";
-      case "saving": return "Changing Info cards…";
-      case "failed": return "Could not confirm the Info cards change. Try again.";
-      default: return "";
-    }
-  };
   const trayGraphMessage = () => {
     switch (trayGraphChange()) {
       case "loading": return "Loading the live tray graph setting…";
@@ -159,6 +154,27 @@ export function Settings() {
     setBusy("");
   };
 
+  const [trustSigned, setTrustSigned] = createSignal<boolean>();
+  const [signedMsg, setSignedMsg] = createSignal("");
+  const readTrustSigned = async () => {
+    try {
+      setTrustSigned(await invoke<boolean>("trust_signed"));
+    } catch {
+      /* engine offline */
+    }
+  };
+  const toggleTrustSigned = async () => {
+    setBusy("signed");
+    setSignedMsg("");
+    try {
+      await invoke("set_trust_signed", { trust: !trustSigned() });
+    } catch (error) {
+      setSignedMsg(String(error));
+    }
+    await readTrustSigned();
+    setBusy("");
+  };
+
   const readGrant = async () => {
     try {
       setGranted(await invoke<boolean>("rule_grant"));
@@ -175,6 +191,7 @@ export function Settings() {
     }
     void readGrant();
     void readMode();
+    if (signaturesSupported) void readTrustSigned();
     void refreshProfiles();
   });
 
@@ -297,27 +314,8 @@ export function Settings() {
 
       <div class="set-group">
         <div class="set-section">Notifications</div>
-        <div class="set-row">
-          <div class="set-meta">
-            <span class="set-name">Info cards</span>
-            <span class="set-desc">Raise a passing card for alerts that need no answer. Allow and Block prompts always show.</span>
-          </div>
-          <button
-            class="rocker"
-            type="button"
-            role="switch"
-            aria-checked={showNotifications()}
-            aria-label="Info cards"
-            aria-disabled={notificationsBusy()}
-            onClick={() => void setShowNotifications(!showNotifications())}
-          >
-            <span class="knob" />
-          </button>
-        </div>
-        <div classList={{ "set-actions": !!notificationsMessage() }}>
-          <span class="set-msg" role="status">{notificationsMessage()}</span>
-        </div>
-        <Show when={notificationChange() !== "loading" && showNotifications()}>
+        <CardLevelRow />
+        <Show when={cardLevelChange() !== "loading" && cardLevel() === "all"}>
           <For each={CARD_KINDS}>
             {(kind) => (
               <div class="set-row sub">
@@ -331,7 +329,7 @@ export function Settings() {
                   role="switch"
                   aria-checked={infoCards()[kind.id]}
                   aria-label={kind.name}
-                  aria-disabled={notificationsBusy() || infoCardChange()?.status === "saving"}
+                  aria-disabled={cardLevelBusy() || infoCardChange()?.status === "saving"}
                   onClick={() => void setInfoCard(kind.id, !infoCards()[kind.id])}
                 >
                   <span class="knob" />
@@ -393,6 +391,28 @@ export function Settings() {
             </For>
           </div>
         </div>
+        <Show when={signaturesSupported}>
+          <div class="set-row">
+            <div class="set-meta">
+              <span class="set-name">Let signed apps connect</span>
+              <span class="set-desc">
+                An app goes online without asking when Windows verifies its publisher's signature. Unsigned
+                apps, scripts, and anything that listens for connections still ask.
+              </span>
+              <Show when={signedMsg()}><span class="set-desc">{signedMsg()}</span></Show>
+            </div>
+            <button
+              class="rocker"
+              role="switch"
+              aria-checked={trustSigned() ?? false}
+              aria-label="Let signed apps connect"
+              disabled={busy() === "signed" || trustSigned() === undefined}
+              onClick={() => void toggleTrustSigned()}
+            >
+              <span class="knob" />
+            </button>
+          </div>
+        </Show>
       </div>
 
       <div class="set-group">

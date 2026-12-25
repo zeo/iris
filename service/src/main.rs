@@ -14,6 +14,8 @@ mod paths;
 mod platform;
 mod plugins;
 mod quota;
+#[cfg(has_platform)]
+mod recognize;
 mod rules;
 mod server;
 #[cfg(windows)]
@@ -195,12 +197,12 @@ pub(crate) fn open_rules(store: &Arc<Mutex<Store>>) -> anyhow::Result<Arc<Mutex<
     let mut rules = RuleStore::new()?;
 
     #[cfg(has_platform)]
-    rules.trust_apps(
-        &store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .trusted_apps(),
-    );
+    {
+        let store = store.lock().unwrap_or_else(|error| error.into_inner());
+        rules.trust_apps(&store.trusted_apps());
+        let new_install = store.list_apps().is_empty() && rules.list().is_empty();
+        rules.restore_trust_signed(new_install);
+    }
     #[cfg(not(has_platform))]
     let _ = store;
 
@@ -276,6 +278,19 @@ pub(crate) async fn watch_rules(rules: Arc<Mutex<RuleStore>>) -> anyhow::Result<
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) async fn watch_rules(_rules: Arc<Mutex<RuleStore>>) -> anyhow::Result<()> {
     std::future::pending().await
+}
+
+/// whether blocking `path` would take the whole machine offline
+pub(crate) fn is_essential(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        platform::is_essential(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(test)]

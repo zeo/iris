@@ -84,6 +84,14 @@ impl Drop for Shaper {
     }
 }
 
+/// drop a cap tree an engine that crashed left on the default interface
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_leftover() {
+    if let Some(device) = crate::default_device() {
+        run_tc(&teardown(&device));
+    }
+}
+
 /// remove iris's root qdisc from a device, leaving anything else alone. a
 /// failure here only means the root was not ours or was already gone
 fn teardown(device: &str) -> Vec<String> {

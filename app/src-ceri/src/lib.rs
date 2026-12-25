@@ -18,6 +18,7 @@ mod updater;
 
 use ceri::{MenuItem, Monitor, TrayConfig, TrayEvent, WindowAction, WindowConfig};
 use iris_core::FirewallMode;
+use prefs::CardLevel;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use tracing_subscriber::{filter::Targets, fmt, prelude::*};
 
@@ -61,6 +62,21 @@ const MODES: [(FirewallMode, &str, &str); 3] = [
     (FirewallMode::Lockdown, "mode-lockdown", "Lockdown: block everything"),
 ];
 
+const CARD_LEVELS: [(CardLevel, &str, &str); 3] = [
+    (CardLevel::All, "cards-all", "Show every alert"),
+    (CardLevel::Questions, "cards-questions", "Only allow and block questions"),
+    (CardLevel::Off, "cards-off", "Show nothing"),
+];
+
+/// tick the tray entry for `level` and untick the others
+pub(crate) fn refresh_card_menu(app: &ceri::AppHandle, level: CardLevel) {
+    if let Some(tray) = app.tray() {
+        for (item_level, id, _) in &CARD_LEVELS {
+            tray.set_checked(id, *item_level == level);
+        }
+    }
+}
+
 /// tick the tray entry for `mode` and untick the others
 pub(crate) fn refresh_mode_menu(app: &ceri::AppHandle, mode: FirewallMode) {
     if let Some(tray) = app.tray() {
@@ -100,7 +116,10 @@ const MAIN_COMMANDS: &[&str] = &[
     "forget_apps",
     "rule_grant",
     "set_rule_grant",
-    "set_notifications_enabled",
+    "set_card_level",
+    "opening_tab",
+    "trust_signed",
+    "set_trust_signed",
     "set_info_cards",
     "host_prefs",
     "set_firewall_mode",
@@ -142,6 +161,7 @@ const PROMPT_COMMANDS: &[&str] = &[
     "prompt_cards",
     "set_prompt_aside",
     "dismiss_info_card",
+    "open_alerts",
     "resize_connection_prompts",
     "set_prompt_hit_region",
     "report_display_scale",
@@ -225,7 +245,7 @@ pub fn run() {
         .on_start(move |app| {
             ipc::spawn(app.clone(), cmd_rx);
             let prefs = prefs::load();
-            notify::apply_enabled(prefs.notifications);
+            notify::apply_card_level(app, prefs.card_level());
             traygraph::apply_enabled(app, prefs.tray_graph);
             if let Err(error) = startup::repair_launch_at_login() {
                 tracing::warn!("could not refresh launch at login: {error}");
@@ -291,7 +311,14 @@ fn commands(app: ceri::App) -> ceri::App {
         )
         .blocking_json_command("prompt_cards", ceri::command!(|| wait(prompt::prompt_cards())))
         .blocking_json_command("set_prompt_aside", ceri::command!(|id: i64| prompt::set_prompt_aside(id)))
+        .blocking_json_command("open_alerts", ceri::command!(|| open_tab(&handle(), "alerts")))
+        .blocking_json_command("opening_tab", ceri::command!(|| take_opening_tab()))
         .blocking_json_command("dismiss_info_card", ceri::command!(|id: u64| prompt::dismiss_info_card(id)))
+        .blocking_json_command("trust_signed", ceri::command!(|| wait(ipc::trust_signed())))
+        .blocking_json_command(
+            "set_trust_signed",
+            ceri::command!(|trust: bool| wait(rulectl::set_trust_signed(trust))),
+        )
         .blocking_json_command("firewall_mode", ceri::command!(|| wait(rulectl::firewall_mode())))
         .blocking_json_command(
             "get_host_usage",
@@ -344,8 +371,8 @@ fn commands(app: ceri::App) -> ceri::App {
             ceri::command!(|mode: String| wait(rulectl::set_firewall_mode(handle(), mode))),
         )
         .blocking_json_command(
-            "set_notifications_enabled",
-            ceri::command!(|enabled: bool| notify::set_notifications_enabled(enabled)),
+            "set_card_level",
+            ceri::command!(|level: CardLevel| notify::set_card_level(&handle(), level)),
         )
         .blocking_json_command(
             "set_info_cards",
@@ -548,10 +575,14 @@ fn tray_menu() -> Vec<MenuItem> {
         .iter()
         .map(|(mode, id, label)| MenuItem::check(*id, *label, *mode == FirewallMode::Ask))
         .collect();
+    let levels = CARD_LEVELS
+        .iter()
+        .map(|(level, id, label)| MenuItem::check(*id, *label, *level == CardLevel::All))
+        .collect();
     vec![
         MenuItem::new("show", "Show Iris"),
         MenuItem::submenu("Firewall mode", modes),
-        MenuItem::check("pause-prompts", "Pause connection prompts", prompt::snoozed()),
+        MenuItem::submenu("Alert cards", levels),
         MenuItem::Separator,
         MenuItem::new("quit", "Quit"),
     ]
@@ -564,12 +595,12 @@ fn tray_event(app: &ceri::AppHandle, event: TrayEvent) {
     };
     match id.as_str() {
         "show" => reveal(app),
-        // the check item has flipped itself by now, as the pause it stands for does here
-        "pause-prompts" => prompt::set_snoozed(app, !prompt::snoozed()),
         "quit" => app.exit(),
         id => {
             if let Some((mode, _, _)) = MODES.iter().find(|(_, mode_id, _)| *mode_id == id) {
                 choose_mode(app, *mode);
+            } else if let Some((level, _, _)) = CARD_LEVELS.iter().find(|(_, level_id, _)| *level_id == id) {
+                notify::set_card_level(app, *level);
             }
         }
     }
@@ -594,6 +625,23 @@ fn choose_mode(app: &ceri::AppHandle, mode: FirewallMode) {
 /// whether the main window is open to draw what the engine sends
 pub(crate) fn main_open(app: &ceri::AppHandle) -> bool {
     app.windows().is_some_and(|windows| windows.state("main").is_some())
+}
+
+/// the tab a window about to load should start on
+static OPENING_TAB: Mutex<Option<&str>> = Mutex::new(None);
+
+fn take_opening_tab() -> Option<&'static str> {
+    OPENING_TAB.lock().unwrap_or_else(|error| error.into_inner()).take()
+}
+
+/// bring the main window up on `tab`
+fn open_tab(app: &ceri::AppHandle, tab: &'static str) {
+    if main_open(app) {
+        app.emit("show-tab", tab);
+    } else {
+        *OPENING_TAB.lock().unwrap_or_else(|error| error.into_inner()) = Some(tab);
+    }
+    reveal(app);
 }
 
 /// open the main window fitted to the primary monitor, where ceri centres it,

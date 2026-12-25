@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Key } from "@solid-primitives/keyed";
-import { invoke } from "./lib/host";
+import { invoke, listen } from "./lib/host";
+import { EssentialDialog } from "./components/EssentialDialog";
 import { Titlebar } from "./components/Titlebar";
 import { Icon } from "./components/Icon";
 import { createTheme } from "./lib/theme";
@@ -8,6 +9,7 @@ import { persisted } from "./lib/persist";
 import { activityExpanded, engine, initEngine, serviceOffer, setTickCadence } from "./lib/engine";
 import { initAlerts, refreshAlerts, unackedCount } from "./lib/alerts";
 import { initQuota } from "./lib/quota";
+import { initCardLevel } from "./lib/settings";
 import { Protect } from "./tabs/Protect";
 import { Activity } from "./tabs/Activity";
 import { Graph } from "./tabs/Graph";
@@ -101,6 +103,12 @@ export function App() {
     initEngine();
     initAlerts();
     initQuota();
+    void initCardLevel();
+    // a card asked for a tab: named up front for a window it opened, as an
+    // event for one already here
+    const show = listen<string>("show-tab", ({ payload }) => setTab(payload));
+    onCleanup(() => void show.then((unlisten) => unlisten()));
+    void invoke<string | null>("opening_tab").then((asked) => asked && setTab(asked)).catch(() => undefined);
   });
 
   // the tab list depends on the plugin catalog, so load it with the engine
@@ -295,6 +303,7 @@ export function App() {
         <span class="sp" />
         <span class="cell">iris v{__APP_VERSION__}</span>
       </footer>
+      <EssentialDialog />
     </div>
   );
 }

@@ -14,6 +14,8 @@ mod dns;
 #[cfg(windows)]
 mod egress;
 #[cfg(windows)]
+mod essential;
+#[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod netevent;
@@ -21,6 +23,8 @@ mod netevent;
 mod network;
 #[cfg(windows)]
 mod proc;
+#[cfg(windows)]
+mod sign;
 #[cfg(windows)]
 mod spawn;
 #[cfg(windows)]
@@ -39,11 +43,15 @@ pub use dns::{addresses_of, new_map, DnsMap};
 #[cfg(windows)]
 pub use egress::{AppPin, PluginNet};
 #[cfg(windows)]
+pub use essential::is_essential;
+#[cfg(windows)]
 pub use etw::Monitor;
 #[cfg(windows)]
 pub use netevent::DeniedConnection as PendingConnection;
 #[cfg(windows)]
 pub use network::current_network;
+#[cfg(windows)]
+pub use sign::{original_name, signer};
 #[cfg(windows)]
 pub use spawn::{random_token, spawn_restricted, RestrictedChild};
 #[cfg(windows)]

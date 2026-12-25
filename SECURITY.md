@@ -2,8 +2,8 @@
 
 Iris runs a privileged engine (a Windows service or a systemd unit). It changes
 firewall rules through an admin-only elevation channel, or through a stored
-rule grant for a desktop account the user authorized once. Bugs in that surface
-can have real consequences, so security reports are welcome and taken seriously.
+rule grant for a desktop account the user authorized once. Reports about bugs in
+any of that are welcome.
 
 ## Reporting a vulnerability
 
@@ -12,7 +12,7 @@ vulnerability reporting: open the **Security** tab of this repository and choose
 **Report a vulnerability**. That opens a private advisory visible only to you and
 the maintainer.
 
-Include what you need to make the problem concrete: affected component (engine,
+Include the affected component (engine,
 IPC socket, elevation channel, rule grant, state directory, plugin sandbox,
 updater, UI), platform and version, reproduction steps, and the impact you think
 it has. A proof of concept helps but is not required.

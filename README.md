@@ -2,129 +2,130 @@
   <img src="docs/banner.png" alt="iris" width="360">
 </p>
 
-A firewall and network monitor for Windows and Linux. Iris watches application
-network traffic and puts you in control of what is allowed to
-connect: per-app allow and block rules, a live view of what every process is
-talking to, and a running history of how much each one uses.
+A firewall and network monitor for Windows and Linux. Iris shows what every app
+is connecting to and how much data it uses, and lets you allow or block each one.
 
 <p align="center">
   <img src="docs/activity.png" alt="Activity: live per-app traffic" width="820"><br>
   <img src="docs/graph.png" alt="Graph: bandwidth over time, per adapter" width="820">
 </p>
 
-Built native: a small privileged engine (a Windows service, or a systemd unit on
-Linux) does the real work with the OS filtering layer and kernel network events,
-and an unprivileged ceri UI drives it over a local, access-controlled socket.
-Monitoring and rules keep running with the window closed. A rule change goes
-through a separate admin-only channel with an elevation prompt (UAC on Windows,
-polkit on Linux). A desktop account can be authorized once, under Settings,
-Rule changes. After that the engine takes rule changes from that account in the
-active desktop session without a prompt. A live connection prompt can decide
-only its own pending alert through the active desktop session.
+## Installing
 
-## What it does
+Download the online or offline setup for Windows or Linux from the
+[latest release](https://github.com/zeo/iris/releases/latest) and run it. It
+installs the app and the background engine. If the engine isn't running, the app
+offers to install it.
 
-- **Protect**: per-app allow and block rules, so a blocked app stays blocked
-  whether or not the UI is open. Windows enforces them at the Filtering Platform;
-  Linux decides each new connection in the engine behind an nftables queue.
-  Decisions made from a live connection prompt apply immediately. Other rule
-  changes ask for elevation unless the account is authorized. Rules can be
-  narrowed to a remote address or network, a port range, or TCP or UDP, and can
-  last an hour, a day, or until restart. New apps are held until you answer
-  (ask), let through and reported (allow and notify), or everything off the
-  machine is blocked (lockdown).
-- **Profiles**: rule sets and a firewall mode that switch with the network,
-  recognized by the gateway's hardware address.
-- **Limits**: per-app upload caps, through QoS policies on Windows and an htb
-  class per app on Linux, keyed by a mark the engine puts on each new flow.
-  Download caps are Windows only: the engine paces the app's inbound packets
-  through the bundled WinDivert driver, which loads only while a download cap
-  exists and steps aside while a known game anti-cheat (Vanguard, Easy
-  Anti-Cheat, BattlEye, FACEIT) runs.
-- **Activity**: a live table of every app's up and down rate, open connections,
-  and the remote endpoints it is talking to. Open a connection for its host name,
-  network scope, country, and a one-click kill.
-- **Graph**: a scrolling picture of bandwidth over time, total and per app, with
-  live and historical ranges and a live split by adapter (Ethernet, Wi-Fi, VPN).
-- **Usage**: rolling history of how much each app has sent and received, plus
-  per-adapter totals and the hosts each app exchanged data with, downsampled as
-  it ages so the store stays small, with CSV export and an optional data-plan
-  cap warning. The tray icon can draw live throughput.
-- **Alerts**: the first time a new program reaches the network, Iris flags it
-  and shows a card at the bottom-right of the primary monitor. Settings chooses
-  which kinds of info card appear. Watched addresses raise a flag the moment
-  anything contacts them. Iris also flags a decided app that changed on disk, a
-  minute of traffic far above an app's usual, an established app reaching a new
-  domain, and a gateway answering from a new hardware address. Prompts take
-  input only on their own cards, wait out exclusive fullscreen, and can be
-  paused from the tray.
-- **Plugins**: optional extensions run out of process in a restricted sandbox,
-  with capabilities limited to the powers you approve. A plugin can annotate endpoints, raise
-  alerts, suggest firewall rules for your review, and show its own panel tab.
-- **Settings**: throughput units, which info cards show, the tray graph, the
-  firewall mode, network profiles, rule changes without a prompt, the data plan
-  cap, launch at login, and one-click install or removal of the background
-  engine.
+## Features
 
-Endpoint enrichment (network scope and the watchlist today, more via plugins)
-is resolved in the engine and shown on the connection detail drawer.
+### Rules
 
-Rules can be backed up to a JSON file and restored from one. A restore always
-runs elevated, one prompt for the whole file, even on an authorized account. To
-watch addresses, put one IP or CIDR per line (with `#` comments) in the
-watchlist file (`%ProgramData%\Iris\watchlist.txt` on Windows,
-`/var/lib/iris/watchlist.txt` on Linux); matching endpoints get a danger badge
-and an alert on first contact.
+Block or allow an app, optionally only for one remote address or network, a port
+range, or TCP or UDP. A rule can last an hour, a day, or until restart. Rules can
+be saved to a JSON file and restored from one.
+
+The firewall mode decides what happens to an app without a rule:
+
+- ask: hold it until you answer
+- allow and notify: let it through and tell you
+- lockdown: block everything that leaves the machine
+
+Profiles switch the rules and the mode when you change networks. Iris recognises
+a network by its gateway's hardware address.
+
+### Bandwidth limits
+
+Each app can have an upload cap on Windows and Linux. Download caps are Windows
+only and use the bundled WinDivert driver, which is loaded only while a download
+cap exists. It pauses while the Vanguard, Easy Anti-Cheat, BattlEye or FACEIT
+anti-cheat is running.
+
+### Monitoring
+
+- Activity lists each app's current upload and download rate, its open
+  connections and the addresses it is talking to. A connection opens to show its
+  host name, network scope and country, with a button to kill it.
+- Graph plots bandwidth over time, in total, per app, and live per adapter
+  (Ethernet, Wi-Fi, VPN).
+- Usage records how much each app and adapter has sent and received, and which
+  hosts each app exchanged data with. Older records are kept in less detail to
+  limit the size of the database. It exports to CSV and can warn you about a data
+  plan cap.
+
+The tray icon can also show live throughput.
+
+### Alerts
+
+Iris shows a card at the bottom right of the primary monitor the first time a
+program uses the network. It also reports:
+
+- an app with a rule whose file changed on disk
+- a minute of traffic far above an app's usual amount
+- an established app reaching a new domain
+- a gateway answering from a new hardware address
+- contact with an address on your watchlist
+
+Settings chooses which of these cards appear. Cards wait while a program is in
+exclusive fullscreen, and can be paused from the tray.
+
+The watchlist is a text file with one IP or CIDR per line and `#` for comments:
+`%ProgramData%\Iris\watchlist.txt` on Windows, `/var/lib/iris/watchlist.txt` on
+Linux.
+
+## How it works
+
+A privileged engine runs as a Windows service or a systemd unit. It reads network
+events from the OS and enforces the rules, so both keep working when the window is
+closed. Windows enforces rules through the Windows Filtering Platform. On Linux
+the engine decides each new connection through an nftables queue. Upload caps use
+QoS policies on Windows and one htb class per app on Linux.
+
+The app itself has no special rights and reaches the engine over a local socket
+with access control. Changing a rule asks for elevation: UAC on Windows, polkit on
+Linux. Under Settings, Rule changes, you can authorize an account once, and its
+later changes in the active desktop session need no prompt. Two cases differ:
+
+- Answering a live connection prompt needs no elevation, but can only decide that
+  one alert.
+- Restoring rules from a file always asks once for the whole file, even on an
+  authorized account.
 
 ## Plugins
 
-Iris extends through out-of-process plugins rather than code in the engine. A
-plugin is a normal executable installed under the plugins directory
+A plugin can annotate addresses, raise alerts, suggest firewall rules and show its
+own tab. It is an ordinary executable in its own folder
 (`%ProgramData%\Iris\plugins\<id>\` on Windows, `/var/lib/iris/plugins/<id>/` on
-Linux) with a `plugin.json` manifest declaring what it wants: capabilities (observe
-traffic, annotate endpoints, raise alerts, suggest rules, show a panel) and the
-exact hosts it needs to reach. Nothing runs until the user reviews that
-declaration in the Plugins tab and enables it. Approving or enabling a plugin
-takes the same authority as a rule change: an elevation prompt, or none on an
-authorized account. Turning a plugin off needs neither.
+Linux), with a `plugin.json` that lists the capabilities it wants and the exact
+hosts it needs to reach.
 
-The sandbox is enforced by the service, not trusted to the plugin. On Windows
-each child runs under a restricted low-integrity token with every privilege
-stripped; on Linux it runs as a dedicated unprivileged account with no new
-privileges and capped resources. Its network access is pinned to consented
-endpoints through the Filtering Platform on Windows and a private cgroup-v2
-nftables boundary on Linux. Linux plugins share one sandbox account while
-retaining separate network grants; an empty egress list means no network at all.
-A plugin cannot change firewall rules. The strongest thing it can do is file a
-rule proposal, which sits in Protect until the user accepts it through the same
-route as a manual rule. Panels are declarative: a plugin returns data widgets
-and the UI renders them with its own primitives, so no plugin code ever runs in
-the interface.
+Nothing runs until you review that list in the Plugins tab and enable the plugin.
+Enabling needs the same permission as a rule change. Turning one off does not.
 
-Plugin authors implement one trait from the `iris-plugin` crate and call
-`run()`; the SDK handles the pipe, the handshake, and delivery.
+The engine sandboxes each plugin. On Windows it runs under a low-integrity token
+with every privilege removed, and the Filtering Platform limits it to the hosts
+you approved. On Linux it runs as an unprivileged account with capped resources
+and its own nftables rules. All Linux plugins share that account, but each has its
+own network access. A plugin that lists no hosts gets no network.
+
+Plugins can't change firewall rules. They can propose one, which waits in Protect
+until you accept it. A plugin's tab is made of data that Iris draws itself, so
+plugin code never runs in the interface.
+
+To write one, implement the trait in the `iris-plugin` crate and call `run()`.
 
 ## Layout
 
 ```
-crates/iris-core          platform-neutral models, engine traits, aggregation
-crates/iris-ipc           framed wire protocol shared by the service and UI
-crates/iris-platform-win  Windows backend: ETW capture, WFP filters, connections
+crates/iris-core           models, engine traits, aggregation
+crates/iris-ipc            wire protocol between the service and the UI
+crates/iris-platform-win   Windows backend: ETW capture, WFP filters, connections
 crates/iris-platform-linux Linux backend: sock_diag, NFQUEUE, nftables, systemd
-crates/iris-plugin        the SDK plugin authors build against
-crates/iris-store         SQLite history, usage rollups, and alerts
-service                   the privileged Windows/systemd engine host
-app                       the ceri + SolidJS desktop UI
+crates/iris-plugin         SDK for plugin authors
+crates/iris-store          SQLite history, usage and alerts
+service                    the privileged engine
+app                        the ceri + SolidJS desktop UI
 ```
-
-The engine is written against traits in `iris-core`; Windows and Linux provide
-platform implementations behind the same service surface.
-
-## Installing
-
-Download the latest release from the repository's Releases page. On Windows or
-Linux, run the online or offline setup. It installs the app and the background
-engine together. If the engine is not running, the app offers to install it.
 
 ## Building
 
@@ -143,9 +144,8 @@ rebuild.
 
 ## Contributing
 
-Build steps, the checks to run, and how to send a change are in
-[CONTRIBUTING.md](CONTRIBUTING.md). Security issues go through private reporting,
-see [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks to run and how to send a change.
+Report security issues privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Credits
 
@@ -156,14 +156,3 @@ licensed under CC-BY-4.0.
 
 Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
 your option. Bundled third-party data is credited in [NOTICE](NOTICE).
-
-## Status
-
-Working: the instrument shell, live per-app/per-process Activity with connection
-drill-down, host names, and endpoint enrichment; the scrolling bandwidth graph
-over live and historical ranges with a per-adapter split; allow/block rules
-enforced through WFP on Windows and an nftables queue on Linux, with JSON backup
-and restore; usage history with per-adapter totals and CSV export; first-seen,
-watchlist, and watcher alerts as cards; the sandboxed plugin runtime with
-consent, egress pinning, rule proposals, and panel tabs; a settings surface; and
-the self-installing background service with signed auto-updates.

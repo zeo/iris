@@ -36,6 +36,21 @@ fn target_name(target: &EnrichTarget) -> String {
 #[allow(unused_imports)]
 use std::collections::HashMap;
 
+/// leave out denials of an app the user was asked about within the last second
+#[cfg(has_platform)]
+fn unthrottled(
+    mut pending: Vec<crate::platform::PendingConnection>,
+    last_notified: &HashMap<(iris_core::AppId, iris_core::Direction), u64>,
+) -> Vec<crate::platform::PendingConnection> {
+    let now = now_ms();
+    pending.retain(|connection| {
+        last_notified
+            .get(&(connection.app.clone(), connection.direction))
+            .is_none_or(|&last| now.saturating_sub(last) >= 1000)
+    });
+    pending
+}
+
 #[cfg(has_platform)]
 pub(crate) fn publish_pending(
     pending: Vec<crate::platform::PendingConnection>,
@@ -48,19 +63,6 @@ pub(crate) fn publish_pending(
     }
 
     let now = now_ms();
-    let mut unthrottled = Vec::with_capacity(pending.len());
-    for conn in pending {
-        let key = (conn.app.clone(), conn.direction);
-        let last = last_notified.get(&key).copied().unwrap_or(0);
-        if now.saturating_sub(last) >= 1000 || last == 0 {
-            unthrottled.push(conn);
-        }
-    }
-
-    if unthrottled.is_empty() {
-        return;
-    }
-
     let mut to_publish = Vec::new();
     let store = store.lock().unwrap_or_else(|error| error.into_inner());
     let prompt_alerts = store.list_prompt_alerts();
@@ -77,7 +79,7 @@ pub(crate) fn publish_pending(
             })
             .collect();
 
-    for connection in unthrottled {
+    for connection in pending {
         store.ensure_app(connection.app.as_str(), None, now);
         let key = (connection.app.clone(), connection.direction);
         if let Some(existing) = seen.get(&key) {
@@ -147,6 +149,9 @@ fn start_pending_publisher(
         while let Ok(first) = pending.recv() {
             let batch: Vec<_> = std::iter::once(first).chain(pending.try_iter()).collect();
             tracing::debug!(count = batch.len(), "received pending connections");
+            // looking for an answer reads every rule and accepted app, too much
+            // to repeat for each packet an app retries while its prompt is up
+            let batch = unthrottled(batch, &last_notified);
             let batch = crate::recognize::settle(batch, &rules, &store, &mut signers);
             publish_pending(batch, &store, &engine, &mut last_notified);
         }
@@ -425,6 +430,31 @@ mod tests {
         assert_eq!(alert1.id, alert2.id);
         assert_eq!(store.lock().unwrap().list_prompt_alerts().len(), 1);
     }
+
+    #[test]
+    fn a_retry_within_a_second_of_its_prompt_is_not_looked_at_again() {
+        let denied = |path: &str, direction| crate::platform::PendingConnection {
+            app: AppId::from_path(path),
+            remote: Endpoint {
+                addr: "203.0.113.7".parse().unwrap(),
+                port: 443,
+                protocol: Protocol::Tcp,
+            },
+            direction,
+        };
+        let asked = denied("/usr/bin/asked", Direction::Outbound);
+        let other_way = denied("/usr/bin/asked", Direction::Inbound);
+        let earlier = denied("/usr/bin/earlier", Direction::Outbound);
+        let new = denied("/usr/bin/new", Direction::Outbound);
+        let now = now_ms();
+        let last_notified = HashMap::from([
+            ((asked.app.clone(), asked.direction), now),
+            ((earlier.app.clone(), earlier.direction), now - 1000),
+        ]);
+        let pending = vec![asked.clone(), other_way.clone(), earlier.clone(), asked, new.clone()];
+        assert_eq!(unthrottled(pending, &last_notified), [other_way, earlier, new]);
+    }
+
     #[test]
     fn a_retry_burst_in_one_batch_raises_one_alert() {
         let engine = Engine::new();

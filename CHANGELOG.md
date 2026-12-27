@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### Added
 - One switch for what Iris shows on screen: every alert, only the questions, or nothing. It sits at the top of Alerts and in Settings, the tray has it, the bell on each card leads to it, and the choice holds across restarts. It replaces the tray's "Pause connection prompts", which did not.
 - Windows: an app whose publisher's signature Windows verifies can connect out without asking. On for a new install, off for one that updates, and switched under Settings, Firewall. Unsigned apps, programs that run whatever script they are given, and anything that listens for connections still ask. The rule goes away if the file loses that signature.
@@ -16,11 +18,20 @@ All notable changes to this project are documented here. The format follows
 - An app that updates into a new version folder keeps its rules instead of asking again. An allow carries over only when the same publisher signed both versions; a block always does.
 - "App changed on disk" is raised only when the new file is unsigned or signed by someone else.
 - "New destination" alerts skip browsers and other apps that go everywhere, and stop at five a day.
+- Iris starts faster: it carries its icon at the size it is used instead of unpacking a 1024 pixel one each time.
+- The Graph tab draws new samples in the same frame as their numbers, and the interface redraws only what a tick changed.
+- Windows: the engine counts traffic straight from each network event, without a schema lookup per packet.
+- New usage rows and last-seen times are written once a minute in one commit.
+- Linux: the engine wakes less often, skips sockets that are already closed, and gives memory back after a burst of connections.
 - The wire protocol is now version 19. The setup updates the app and engine together.
 
 ### Fixed
 - Closing connection cards quickly no longer leaves the next card cut off, and the top of a card is no longer clipped into its title.
 - Windows: uninstalling Iris removes its firewall filters. The setup removed only the service, so the filters stayed and blocked every app without a rule, installers included. If a crash or an interrupted uninstall still leaves some behind, they stop at the next restart once the service is gone.
+- Alert, tray graph and card settings show what was saved, and go back when a change fails.
+- Usage history that failed to load can be retried, a missing total no longer reads as zero, and a data plan shows its real usage above the cap.
+- Copying an address says whether it worked, connection details take keyboard focus, and info cards wait while they have it.
+- The tray icon and tooltip return to their defaults when the engine disconnects.
 - `--uninstall` and `--clear-firewall` finish the cleanup when the service is already gone or a step fails, and report a filter that would not go.
 - Windows: ask mode no longer holds back name lookups, address leases and the rest of what Windows needs to be online, so a new install does not start offline.
 - Windows: "System" can be allowed. Its rules never took effect.

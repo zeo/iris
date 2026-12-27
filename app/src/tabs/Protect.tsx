@@ -112,6 +112,29 @@ export function visibleRowWindow(
   };
 }
 
+// every change of the mounted rows lays out the whole table, so while scrolling
+// keep them until fewer than this many are left beyond the visible ones
+export const PROTECT_SPARE_ROWS = 2;
+
+export function settledRowWindow(
+  previous: RowWindow | undefined,
+  total: number,
+  scrollTop: number,
+  viewportHeight: number,
+  sectionOffsetTop: number,
+): RowWindow {
+  const next = visibleRowWindow(total, scrollTop, viewportHeight, sectionOffsetTop);
+  if (!previous || next.start === next.end) return next;
+  const needed = visibleRowWindow(
+    total, scrollTop, viewportHeight, sectionOffsetTop, PROTECT_ROW_HEIGHT, PROTECT_SPARE_ROWS,
+  );
+  const reach = PROTECT_OVERSCAN - PROTECT_SPARE_ROWS;
+  const settled = previous.end * PROTECT_ROW_HEIGHT + previous.bottomPx === total * PROTECT_ROW_HEIGHT &&
+    previous.start <= needed.start && previous.start >= next.start - reach &&
+    previous.end >= needed.end && previous.end <= next.end + reach;
+  return settled ? previous : next;
+}
+
 const rowWindowEqual = (a: RowWindow, b: RowWindow) =>
   a.start === b.start && a.end === b.end && a.topPx === b.topPx && a.bottomPx === b.bottomPx;
 
@@ -404,19 +427,15 @@ export function Protect() {
     if (!scroller) return;
     const onScroll = () => setScrollTop(scroller!.scrollTop);
     scroller.addEventListener("scroll", onScroll, { passive: true });
+    // only the window can resize the scroller. a ResizeObserver on it would have
+    // the page laid out again on every step of a scroll
     window.addEventListener("resize", measureScrollBounds);
-    let observer: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(measureScrollBounds);
-      observer.observe(scroller);
-    }
     measureScrollBounds();
     const frame = requestAnimationFrame(measureScrollBounds);
     onCleanup(() => {
       cancelAnimationFrame(frame);
       scroller?.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", measureScrollBounds);
-      observer?.disconnect();
     });
   });
 
@@ -452,7 +471,7 @@ export function Protect() {
   });
 
   const liveWindow = createMemo(
-    () => visibleRowWindow(liveCount(), scrollTop(), viewportHeight(), tbodyOffsetTop()),
+    (previous: RowWindow | undefined) => settledRowWindow(previous, liveCount(), scrollTop(), viewportHeight(), tbodyOffsetTop()),
     undefined,
     { equals: rowWindowEqual },
   );
@@ -462,10 +481,10 @@ export function Protect() {
   });
 
   const inactiveWindow = createMemo(
-    () => {
+    (previous: RowWindow | undefined) => {
       if (!showInactive()) return { start: 0, end: 0, topPx: 0, bottomPx: 0 };
       const offset = tbodyOffsetTop() + (liveCount() + 1) * PROTECT_ROW_HEIGHT;
-      return visibleRowWindow(inactiveCount(), scrollTop(), viewportHeight(), offset);
+      return settledRowWindow(previous, inactiveCount(), scrollTop(), viewportHeight(), offset);
     },
     undefined,
     { equals: rowWindowEqual },

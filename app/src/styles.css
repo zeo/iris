@@ -1186,8 +1186,6 @@ html {
   font-weight: 400;
   padding: var(--s2) var(--s3);
   border-bottom: 1px solid var(--line);
-  position: sticky;
-  top: 0;
   background: var(--bg1);
   cursor: pointer;
   user-select: none;
@@ -2185,13 +2183,7 @@ html {
   padding-top: 6px;
   padding-bottom: 6px;
 }
-.protect-table tbody tr {
-  content-visibility: auto;
-  contain-intrinsic-block-size: 49px;
-}
 .protect-table tbody tr.protect-spacer {
-  content-visibility: visible;
-  contain-intrinsic-block-size: auto;
   pointer-events: none;
 }
 .protect-table tbody tr.protect-spacer td,

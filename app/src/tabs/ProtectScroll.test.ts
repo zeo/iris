@@ -63,3 +63,42 @@ it("reads scroll position on a shrinking table but not on same-size telemetry up
   }
   expect(frames.size).toBe(0);
 });
+
+it("mounts other rows only when a scroll nears their edge or the window grows", () => {
+  const apps = Array.from({ length: 200 }, (_, i): AppSample => ({
+    app: "/fixture/" + String(i).padStart(3, "0"), name: null, online: true,
+    rate_sent: 0, rate_recv: 0, connections: 1, total: { sent: 0, recv: 0 }, hosts: [], processes: [],
+  }));
+  vi.spyOn(engine, "apps").mockReturnValue(apps);
+  vi.mocked(invoke).mockImplementation(async (name) => name === "list_caps" ? [] : null);
+  const root = document.createElement("main");
+  root.className = "content";
+  let height = 10 * PROTECT_ROW_HEIGHT;
+  Object.defineProperty(root, "clientHeight", { get: () => height });
+  vi.spyOn(HTMLTableSectionElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => ({ top: -root.scrollTop }) as DOMRect);
+  document.body.append(root);
+  const dispose = render(Protect, root);
+  const rows = () => [...root.querySelectorAll(".protect-table tbody tr:not(.protect-spacer)")];
+  const scrollTo = (row: number) => {
+    root.scrollTop = row * PROTECT_ROW_HEIGHT;
+    root.dispatchEvent(new Event("scroll"));
+  };
+  try {
+    scrollTo(50);
+    const mounted = rows();
+    expect(mounted).toHaveLength(10 + 2 * PROTECT_OVERSCAN);
+    scrollTo(53);
+    expect(rows().every((row, i) => row === mounted[i])).toBe(true);
+    scrollTo(50 + PROTECT_OVERSCAN);
+    expect(rows()[0].textContent).toContain("/fixture/050");
+
+    height = 40 * PROTECT_ROW_HEIGHT;
+    window.dispatchEvent(new Event("resize"));
+    expect(rows()).toHaveLength(40 + 2 * PROTECT_OVERSCAN);
+  } finally {
+    dispose();
+    root.remove();
+    vi.restoreAllMocks();
+  }
+});

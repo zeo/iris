@@ -26,11 +26,19 @@ async function open(app: string) {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
   document.body.append(root);
   mock.invoke.mockReset().mockImplementation(async (name: string) =>
     name === "prompt_cards" ? { decisions: [alert()], info: [], error: null } : undefined);
 });
-afterEach(() => dispose());
+afterEach(() => {
+  dispose();
+  vi.unstubAllGlobals();
+});
 
 it("blocks a part of windows only on a second press that names it", async () => {
   await open("c:\\windows\\system32\\svchost.exe");

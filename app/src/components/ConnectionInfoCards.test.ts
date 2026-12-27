@@ -21,6 +21,11 @@ let notice: typeof initial;
 let dispose: () => void;
 
 beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.mocked(invoke).mockClear();
   notice = initial;
@@ -37,6 +42,7 @@ afterEach(() => {
   outside.remove();
   mock.refresh = undefined;
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);

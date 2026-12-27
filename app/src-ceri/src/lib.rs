@@ -307,7 +307,7 @@ fn commands(app: ceri::App) -> ceri::App {
         )
         .blocking_json_command(
             "set_prompt_hit_region",
-            ceri::command!(|rects: Vec<prompt::HitRect>| prompt::set_prompt_hit_region(handle(), rects)),
+            ceri::command!(|heights: Vec<f64>| prompt::set_prompt_hit_region(handle(), heights)),
         )
         .blocking_json_command("prompt_cards", ceri::command!(|| wait(prompt::prompt_cards())))
         .blocking_json_command("set_prompt_aside", ceri::command!(|id: i64| prompt::set_prompt_aside(id)))

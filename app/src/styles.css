@@ -588,6 +588,7 @@ html {
   height: 100vh;
   display: flex;
   flex-direction: column;
+  /* keep in sync with CARD_GAP in prompt.rs */
   gap: 10px;
   align-items: flex-end;
   justify-content: flex-end;

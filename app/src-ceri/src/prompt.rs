@@ -15,6 +15,7 @@ pub(crate) const LABEL: &str = "connection-prompts";
 const CARD_WIDTH: f64 = 420.0;
 // keep in sync with the .connection-prompt max-height in styles.css
 const CARD_HEIGHT: f64 = 256.0;
+// keep in sync with the .connection-prompt-stack gap in styles.css
 const CARD_GAP: f64 = 10.0;
 const EDGE_MARGIN: i32 = 18;
 /// cards in the stack at once; keep in sync with the page
@@ -29,8 +30,9 @@ const WATCH_POLL: Duration = Duration::from_secs(1);
 pub struct PromptState {
     count: AtomicUsize,
     visibility_lock: Mutex<()>,
-    /// card rectangles in css pixels; everything outside them passes input through
-    hit_region: Mutex<Vec<HitRect>>,
+    /// card heights in css pixels, top card first; everything outside the
+    /// cards passes input through
+    card_heights: Mutex<Vec<f64>>,
     snoozed: AtomicBool,
     /// a watcher is waiting for exclusive fullscreen or presentation mode to end
     deferred: AtomicBool,
@@ -63,14 +65,6 @@ pub struct PromptCards {
     decisions: Vec<Alert>,
     info: Vec<InfoCard>,
     error: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
-pub struct HitRect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
 }
 
 #[cfg(windows)]
@@ -179,7 +173,7 @@ fn ensure_host(app: &ceri::AppHandle) {
     let size = host_size(1, scale);
     let (width, height) = logical_size(size, monitor.as_ref());
     state
-        .hit_region
+        .card_heights
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
@@ -232,7 +226,7 @@ fn close_host(app: &ceri::AppHandle, generation: Option<u64>) {
         return;
     }
     state
-        .hit_region
+        .card_heights
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
@@ -413,20 +407,20 @@ pub fn set_snoozed(app: &ceri::AppHandle, snoozed: bool) {
     }
 }
 
-/// the frontend's measured card rectangles; only these pixels take input. the
-/// first non-empty report is what shows a freshly built host, so it never
-/// appears before its cards have painted
-pub fn set_prompt_hit_region(app: ceri::AppHandle, rects: Vec<HitRect>) {
+/// the frontend's measured card heights, top card first; only the cards' pixels
+/// take input. the first non-empty report is what shows a freshly built host,
+/// so it never appears before its cards have painted
+pub fn set_prompt_hit_region(app: ceri::AppHandle, heights: Vec<f64>) {
     let state = &*STATE;
     let _visibility_guard = state
         .visibility_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let has_cards = !physical_rects(&rects, 1.0).is_empty();
+    let has_cards = heights.iter().any(|height| *height > 0.0);
     *state
-        .hit_region
+        .card_heights
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = rects;
+        .unwrap_or_else(|error| error.into_inner()) = heights;
     let Some(windows) = app.windows().filter(|_| state.open.load(Ordering::Acquire)) else {
         return;
     };
@@ -455,7 +449,7 @@ fn host_hwnd(windows: &WindowControl) -> Option<(windows::Win32::Foundation::HWN
     Some((windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void), scale))
 }
 
-/// clip the host to the last reported card rectangles, the way a per-pixel
+/// clip the host to the last reported cards, the way a per-pixel
 /// alpha layered window passes clicks through its clear pixels. an empty set
 /// clips it to nothing, so a host before its cards render never swallows a
 /// click meant for the window beneath
@@ -464,6 +458,7 @@ fn apply_hit_region(windows: &WindowControl) {
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetClientRect};
 
     let control = windows.clone();
     // after the size and position asked of the loop before it
@@ -472,11 +467,17 @@ fn apply_hit_region(windows: &WindowControl) {
         let Some((hwnd, scale)) = host_hwnd(&control) else {
             return;
         };
-        let rects = physical_rects(
+        let mut client = RECT::default();
+        if let Err(error) = unsafe { GetClientRect(hwnd, &mut client) } {
+            tracing::warn!("could not measure connection prompt host: {error}");
+            return;
+        }
+        let rects = card_rects(
             &STATE
-                .hit_region
+                .card_heights
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
+            (client.right, client.bottom),
             scale,
         );
         let radius = (CARD_RADIUS * scale).round() as i32;
@@ -499,18 +500,22 @@ fn apply_hit_region(windows: &WindowControl) {
 #[cfg(not(windows))]
 fn apply_hit_region(_windows: &WindowControl) {}
 
-/// css rectangles to physical (left, top, right, bottom), dropping empty ones
-fn physical_rects(rects: &[HitRect], scale: f64) -> Vec<(i32, i32, i32, i32)> {
-    rects
+/// physical (left, top, right, bottom) of each card in a window of physical
+/// `size`. the page stacks its cards up from the bottom edge, so placing them
+/// against the window itself holds while the page still lays out for the size
+/// before a resize or is animating a card in
+#[cfg(any(windows, test))]
+fn card_rects(heights: &[f64], size: (i32, i32), scale: f64) -> Vec<(i32, i32, i32, i32)> {
+    let (width, height) = size;
+    let mut below = 0.0;
+    heights
         .iter()
-        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-        .map(|rect| {
-            (
-                (rect.x * scale).floor() as i32,
-                (rect.y * scale).floor() as i32,
-                ((rect.x + rect.width) * scale).ceil() as i32,
-                ((rect.y + rect.height) * scale).ceil() as i32,
-            )
+        .rev()
+        .filter(|card| **card > 0.0)
+        .map(|card| {
+            let bottom = f64::from(height) - below * scale;
+            below += card + CARD_GAP;
+            (0, (bottom - card * scale).floor() as i32, width, bottom.ceil() as i32)
         })
         .collect()
 }
@@ -667,7 +672,7 @@ fn trailing_edge(origin: i32, available: u32, extent: f64, margin: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        any_waiting, corner_position, host_size, newest_per_app, physical_rects, stack_height, trailing_edge, HitRect,
+        any_waiting, card_rects, corner_position, host_size, newest_per_app, stack_height, trailing_edge,
     };
     use iris_core::{Alert, AlertKind, AppId, Direction, Endpoint, Protocol};
     use std::collections::HashSet;
@@ -713,12 +718,19 @@ mod tests {
 
     #[test]
     fn hit_region_covers_only_cards_in_physical_pixels() {
-        let rects = [
-            HitRect { x: 0.0, y: 0.0, width: 420.0, height: 228.0 },
-            HitRect { x: 0.0, y: 238.0, width: 0.0, height: 228.0 },
-        ];
-        assert_eq!(physical_rects(&rects, 1.5), vec![(0, 0, 630, 342)]);
-        assert!(physical_rects(&[], 1.0).is_empty());
+        assert_eq!(card_rects(&[250.0, 0.0], (630, 384), 1.5), vec![(0, 9, 630, 384)]);
+        assert_eq!(
+            card_rects(&[80.0, 250.0], (420, 522), 1.0),
+            vec![(0, 272, 420, 522), (0, 182, 420, 262)]
+        );
+        assert!(card_rects(&[], (420, 256), 1.0).is_empty());
+    }
+
+    #[test]
+    fn hit_region_follows_the_window_when_a_card_leaves() {
+        // the same card stays whole in the window it had and in the shorter one
+        assert_eq!(card_rects(&[250.0], (420, 522), 1.0), vec![(0, 272, 420, 522)]);
+        assert_eq!(card_rects(&[250.0], (420, 256), 1.0), vec![(0, 6, 420, 256)]);
     }
 
     #[test]

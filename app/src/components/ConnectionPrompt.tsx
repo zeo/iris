@@ -47,7 +47,7 @@ function QuietButton() {
   );
 }
 
-function TimedInfoCard(props: { card: InfoCard; onDismiss: (id: number) => void }) {
+function TimedInfoCard(props: { card: InfoCard; measure: (card: HTMLElement) => void; onDismiss: (id: number) => void }) {
   const [hovered, setHovered] = createSignal(false);
   const [focused, setFocused] = createSignal(false);
   const dismiss = () => props.onDismiss(props.card.id);
@@ -59,6 +59,7 @@ function TimedInfoCard(props: { card: InfoCard; onDismiss: (id: number) => void 
   return (
     <section
       class="connection-prompt info"
+      ref={props.measure}
       role="status"
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
@@ -130,16 +131,25 @@ export function ConnectionPrompt() {
   };
 
   let stack: HTMLElement | undefined;
-  // offset geometry forces layout and ignores the rise animation's transform,
-  // so the clip matches where each card settles, even before the host shows
+  // heights only: a card's position moves with the rise animation and with a
+  // window size this page may not have laid out for yet
   const reportHitRegion = () => {
-    const rects = Array.from(stack?.querySelectorAll<HTMLElement>(".connection-prompt") ?? []).map((element) => ({
-      x: element.offsetLeft,
-      y: element.offsetTop,
-      width: element.offsetWidth,
-      height: element.offsetHeight,
-    }));
-    void invoke("set_prompt_hit_region", { rects }).catch(() => undefined);
+    const heights = Array.from(
+      stack?.querySelectorAll<HTMLElement>(".connection-prompt") ?? [],
+      (card) => card.getBoundingClientRect().height,
+    );
+    return invoke<void>("set_prompt_hit_region", { heights });
+  };
+  // the host runs commands side by side, so each waits for the one before it
+  // or an older region could land last
+  const queueHostUpdate = (update: () => Promise<void>) => {
+    resizeQueue = resizeQueue.then(update).catch(() => undefined);
+  };
+  const cardSizes = new ResizeObserver(() => queueHostUpdate(reportHitRegion));
+  onCleanup(() => cardSizes.disconnect());
+  const measure = (card: HTMLElement) => {
+    cardSizes.observe(card);
+    onCleanup(() => cardSizes.unobserve(card));
   };
 
   const hide = (id: number) => setHidden((current) => new Set(current).add(id));
@@ -197,11 +207,7 @@ export function ConnectionPrompt() {
   createEffect(() => {
     if (!loaded()) return;
     const count = visibleDecisions().length + visibleInfo().length + (loadError() ? 1 : 0);
-    error();
-    resizeQueue = resizeQueue
-      .then(() => invoke<void>("resize_connection_prompts", { count }))
-      .then(reportHitRegion)
-      .catch(() => undefined);
+    queueHostUpdate(() => invoke<void>("resize_connection_prompts", { count }).then(reportHitRegion));
   });
 
   const decide = async (alert: Alert, action: "allow" | "block") => {
@@ -241,11 +247,11 @@ export function ConnectionPrompt() {
     <main class="connection-prompt-stack" ref={stack}>
       {/* Keep focus and each timeout with the notice id across refreshes. */}
       <Key each={visibleInfo()} by={(card) => card.id}>
-        {(card) => <TimedInfoCard card={card()} onDismiss={dismissInfo} />}
+        {(card) => <TimedInfoCard card={card()} measure={measure} onDismiss={dismissInfo} />}
       </Key>
       <Show when={loadError()}>
         {(message) => (
-          <section class="connection-prompt info" role="alert">
+          <section class="connection-prompt info" ref={measure} role="alert">
             <header>
               <span class="prompt-mark"><Icon name="shield" /></span>
               <span><b>Could not load pending connections</b></span>
@@ -263,6 +269,7 @@ export function ConnectionPrompt() {
           return (
             <section
               class="connection-prompt"
+              ref={measure}
               role="alertdialog"
               aria-modal="true"
               aria-label={`New network connection from ${fileName(application().app)}`}

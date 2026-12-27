@@ -50,7 +50,6 @@ it("reads scroll position on a shrinking table but not on same-size telemetry up
 
     setApps(make(8, 30));
     expect(frames.size).toBe(1);
-    root.scrollTop = 0; // the browser clamps an out-of-range scroll on layout
     paint();
     expect(first()).toBe("00");
     setApps(make(50, 40));

@@ -465,7 +465,8 @@ export function Protect() {
     if (adding()) liveRows();
     if (!scroller) return;
     const frame = requestAnimationFrame(() => {
-      if (scroller) setScrollTop(scroller.scrollTop);
+      // the runtime keeps an offset the shorter page can't reach
+      if (scroller) setScrollTop(Math.min(scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight));
     });
     onCleanup(() => cancelAnimationFrame(frame));
   });

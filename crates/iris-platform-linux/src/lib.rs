@@ -63,7 +63,6 @@ pub use fw::{PendingConnection, Wfp};
 pub use monitor::{Monitor, RecentFlow};
 #[cfg(target_os = "linux")]
 pub use network::{current_network, default_device};
-
 #[cfg(target_os = "linux")]
 pub use proc::runs_program;
 #[cfg(target_os = "linux")]

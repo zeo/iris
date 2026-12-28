@@ -298,24 +298,16 @@ impl SocketOwners {
             {
                 self.walks += 1;
             }
-            let mut first: Vec<u32> = hints
+            let first = hints
                 .into_iter()
-                .chain(self.holders.values().map(|holder| holder.pid))
-                .collect();
-            first.sort_unstable();
-            first.dedup();
-            let mut visit = |pid: u32| {
-                for_each_socket_fd(pid, |fd, inode| {
-                    if wanted.remove(&inode) || incidental.remove(&inode) {
-                        holders.insert(inode, Holder { pid, fd });
-                        unowned.remove(&inode);
-                    }
-                    !wanted.is_empty()
-                })
-            };
-            if first.iter().all(|&pid| visit(pid)) {
-                for_each_number(c"/proc", |pid| first.binary_search(&pid).is_ok() || visit(pid));
-            }
+                .chain(self.holders.values().map(|holder| holder.pid));
+            walk_socket_fds(first, |pid, fd, inode| {
+                if wanted.remove(&inode) || incidental.remove(&inode) {
+                    holders.insert(inode, Holder { pid, fd });
+                    unowned.remove(&inode);
+                }
+                !wanted.is_empty()
+            });
             unowned.extend(wanted.into_iter().map(|inode| (inode, now)));
         }
 
@@ -330,6 +322,41 @@ impl SocketOwners {
     /// see [`crate::monitor::release_spare`]
     pub fn release_spare(&mut self) -> bool {
         crate::monitor::release_spare(&mut self.owners)
+    }
+}
+
+/// the pid holding each of a few sockets, for those a holder was found for. it is
+/// the one [`SocketOwners::refresh`] would name, without confirming every other
+/// socket on the way
+pub fn find_owners(
+    mut wanted: HashSet<u64>,
+    hints: impl IntoIterator<Item = u32>,
+) -> HashMap<u64, u32> {
+    let mut owners = HashMap::new();
+    wanted.remove(&0);
+    if !wanted.is_empty() {
+        walk_socket_fds(hints, |pid, _, inode| {
+            if wanted.remove(&inode) {
+                owners.insert(inode, pid);
+            }
+            !wanted.is_empty()
+        });
+    }
+    owners
+}
+
+/// call `visit(pid, fd, inode)` for each socket fd of the processes in `first`,
+/// then of all the others, until it returns false
+fn walk_socket_fds(
+    first: impl IntoIterator<Item = u32>,
+    mut visit: impl FnMut(u32, u32, u64) -> bool,
+) {
+    let mut first: Vec<u32> = first.into_iter().collect();
+    first.sort_unstable();
+    first.dedup();
+    let mut visit = |pid: u32| for_each_socket_fd(pid, |fd, inode| visit(pid, fd, inode));
+    if first.iter().all(|&pid| visit(pid)) {
+        for_each_number(c"/proc", |pid| first.binary_search(&pid).is_ok() || visit(pid));
     }
 }
 

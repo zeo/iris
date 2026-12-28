@@ -60,6 +60,16 @@ fn index_by_local<'a>(sockets: impl IntoIterator<Item = &'a sockets::SockInfo>) 
     by_local
 }
 
+/// the exact local address first, then a wildcard-bound socket on the port
+fn inode_at(by_local: &HashMap<(IpAddr, u16), u32>, local: (IpAddr, u16)) -> Option<u32> {
+    let addr = local.0.to_canonical();
+    let any_v4 = IpAddr::from([0u8; 4]);
+    let any_v6 = IpAddr::from([0u8; 16]);
+    // a socket bound to [::] without v6only also receives ipv4
+    let candidates: &[IpAddr] = if addr.is_ipv4() { &[addr, any_v4, any_v6] } else { &[addr, any_v6] };
+    candidates.iter().find_map(|candidate| by_local.get(&(*candidate, local.1)).copied())
+}
+
 #[derive(Clone)]
 struct VerdictShared {
     rules: Arc<Mutex<RuleMap>>,
@@ -603,13 +613,33 @@ fn verdict_loop(
     // a pass over the waiting packets dumps every socket, so passes keep apart
     // however many packets come in
     let mut resolve_floor = next_resolve;
+    let mut next_look = next_resolve;
     let mut notified: HashSet<String> = HashSet::new();
     let mut seen_revision = revision.load(Ordering::Acquire);
     let mut next_held_scan = std::time::Instant::now();
     tracing::info!("firewall verdict thread on queue {queue} ready");
     while !stop.requested() {
         let now = std::time::Instant::now();
-        if !unresolved.is_empty() && now >= next_resolve {
+        // a new connection's socket nearly always exists by the time its packet is
+        // here, and asking for that one takes a fraction of a pass
+        if now >= next_look && !unresolved.iter().all(|packet| packet.looked_up) {
+            let (known, new) = std::mem::take(&mut unresolved).into_iter().partition(|packet| packet.looked_up);
+            unresolved = known;
+            let flows: Vec<PacketFlow> = new.iter().map(|packet: &UnresolvedPacket| packet.flow).collect();
+            let apps = resolver.lock().unwrap_or_else(|error| error.into_inner()).look_up(&flows);
+            let missed = apps.iter().any(Option::is_none);
+            for (packet, app) in new.into_iter().zip(apps) {
+                match app {
+                    Some(exe) => decisions.push((packet.message, decide_for(packet.flow, dir, &rules, &exe))),
+                    None => unresolved.push(UnresolvedPacket { looked_up: true, ..packet }),
+                }
+            }
+            // packets that come in meanwhile share the next search, and one that
+            // found nobody has to leave more of the thread's time to the rest
+            next_look = std::time::Instant::now() + now.elapsed() * if missed { 3 } else { 1 };
+        }
+        let looked_up = unresolved.iter().all(|packet| packet.looked_up);
+        if looked_up && !unresolved.is_empty() && now >= next_resolve {
             let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
             resolver.refresh_if_stale(std::time::Duration::from_secs(1));
             // the published snapshot lags new sockets by up to a second, so a
@@ -622,11 +652,11 @@ fn verdict_loop(
             let mut fresh = false;
             let mut waiting = Vec::with_capacity(unresolved.len());
             for packet in unresolved.drain(..) {
-                let mut decision = decide(packet.flow, dir, &rules, &mut resolver);
+                let mut decision = decide(packet.flow, dir, &rules, |local| resolver.cached_exe(local));
                 if decision.is_none() && !tried_live {
                     tried_live = true;
                     resolver.refresh_live();
-                    decision = decide(packet.flow, dir, &rules, &mut resolver);
+                    decision = decide(packet.flow, dir, &rules, |local| resolver.cached_exe(local));
                 }
                 let waited = now.duration_since(packet.since);
                 let local = match dir {
@@ -736,18 +766,24 @@ fn verdict_loop(
                         if nfq.verdict(message).is_err() {
                             worker_failed = true;
                         }
-                    } else if let Some(decision) = decide(
-                        flow,
-                        dir,
-                        &rules,
-                        &mut resolver.lock().unwrap_or_else(|error| error.into_inner()),
-                    ) {
+                    } else if let Some(decision) = decide(flow, dir, &rules, |local| {
+                        // a new connection has a socket of its own, on a port that may
+                        // have been another app's until just now. listeners and UDP
+                        // sockets stay, so those the last snapshot listed will do
+                        if (dir, flow.4) == (Direction::Outbound, Protocol::Tcp) {
+                            return None;
+                        }
+                        let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
+                        resolver.refresh_if_stale(std::time::Duration::from_secs(1));
+                        resolver.cached_exe(local)
+                    }) {
                         decisions.push((message, decision));
                     } else {
                         unresolved.push(UnresolvedPacket {
                             message,
                             flow,
                             since: now,
+                            looked_up: dir == Direction::Inbound,
                         });
                         next_resolve = resolve_floor;
                     }
@@ -760,11 +796,13 @@ fn verdict_loop(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // the queue is drained. packets still waiting on an owner or a
-                // prompt answer are looked at again every 25 ms as before; with
-                // none, sleep until a packet or a stop arrives
+                // the queue is drained
+                let turn = unresolved
+                    .iter()
+                    .any(|packet| !packet.looked_up)
+                    .then(|| next_look.saturating_duration_since(std::time::Instant::now()));
                 let waiting = !held.is_empty() || !unresolved.is_empty();
-                let recheck = waiting.then_some(std::time::Duration::from_millis(25));
+                let recheck = drained_wait(!decisions.is_empty(), turn, waiting);
                 stop.wait_readable(&nfq, recheck);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -854,9 +892,13 @@ struct UnresolvedPacket {
     message: nfq::Message,
     flow: PacketFlow,
     since: std::time::Instant,
+    /// the socket that sent it was asked for, or it is inbound and nobody here
+    /// did, so only a pass can still name the app
+    looked_up: bool,
 }
 
-type PacketFlow = (IpAddr, u16, IpAddr, u16, Protocol);
+/// source address and port, destination address and port, protocol
+pub(crate) type PacketFlow = (IpAddr, u16, IpAddr, u16, Protocol);
 
 enum PacketDecision {
     Verdict(nfq::Verdict),
@@ -876,6 +918,24 @@ fn attribution_timeout_verdict(mode: FirewallMode) -> nfq::Verdict {
         FirewallMode::Notify => nfq::Verdict::Accept,
         FirewallMode::Ask | FirewallMode::Lockdown => nfq::Verdict::Drop,
     }
+}
+
+/// how long to wait for the next packet, none for as long as it takes. verdicts
+/// reached since the last read go out first, a packet nobody looked at yet gets
+/// its turn, and those waiting on an owner or a prompt answer are looked at again
+/// every 25 ms
+fn drained_wait(
+    settled: bool,
+    turn: Option<std::time::Duration>,
+    waiting: bool,
+) -> Option<std::time::Duration> {
+    let recheck = std::time::Duration::from_millis(25);
+    if settled {
+        return Some(std::time::Duration::ZERO);
+    }
+    // poll counts whole milliseconds, and one too few would spin
+    let turn = turn.map(|turn| (turn + std::time::Duration::from_millis(1)).min(recheck));
+    turn.or(waiting.then_some(recheck))
 }
 
 /// how long to leave between two passes over the waiting packets: enough that
@@ -920,7 +980,7 @@ fn decide(
     flow: PacketFlow,
     dir: Direction,
     rules: &Arc<Mutex<RuleMap>>,
-    resolver: &mut Resolver,
+    app_at: impl FnOnce((IpAddr, u16)) -> Option<String>,
 ) -> Option<PacketDecision> {
     let (source, source_port, destination, destination_port, _) = flow;
     let local = match dir {
@@ -934,27 +994,38 @@ fn decide(
     {
         return Some(PacketDecision::Verdict(nfq::Verdict::Drop));
     }
-    let exe = resolver.cached_exe(local)?;
-    let key = AppId::from_path(&exe).0;
+    let exe = app_at(local)?;
+    Some(decide_for(flow, dir, rules, &exe))
+}
+
+/// what the rules say about one flow of the app at `exe`
+fn decide_for(
+    flow: PacketFlow,
+    dir: Direction,
+    rules: &Arc<Mutex<RuleMap>>,
+    exe: &str,
+) -> PacketDecision {
+    let remote = remote_of(flow, dir);
+    let key = AppId::from_path(exe).0;
     let map = rules.lock().unwrap_or_else(|e| e.into_inner());
     match map.lookup(dir, &key, &remote) {
-        Outcome::Enforce(Enforce::Block) => Some(PacketDecision::Verdict(nfq::Verdict::Drop)),
-        Outcome::Enforce(Enforce::Allow) => Some(match map.mark(&key) {
+        Outcome::Enforce(Enforce::Block) => PacketDecision::Verdict(nfq::Verdict::Drop),
+        Outcome::Enforce(Enforce::Allow) => match map.mark(&key) {
             0 => PacketDecision::Verdict(nfq::Verdict::Accept),
             mark => PacketDecision::Accept { mark },
-        }),
+        },
         Outcome::Undecided => {
             let connection = PendingConnection {
                 app: AppId(key),
                 remote,
                 direction: dir,
             };
-            Some(if map.mode == FirewallMode::Notify {
+            if map.mode == FirewallMode::Notify {
                 let mark = map.mark(&connection.app.0);
                 PacketDecision::Report { connection, mark }
             } else {
                 PacketDecision::Pending { connection, flow }
-            })
+            }
         }
     }
 }
@@ -1066,6 +1137,9 @@ struct Resolver {
     socket_owners: crate::proc::SocketOwners,
     by_local: HashMap<(IpAddr, u16), u32>,
     owners: HashMap<u64, u32>,
+    /// the last processes [`Resolver::look_up`] found, newest first: likely to
+    /// connect again, and often done with a connection before a snapshot lists it
+    connecting: std::collections::VecDeque<u32>,
     refreshed_at: std::time::Instant,
     cache_cleared_at: std::time::Instant,
     generation: u64,
@@ -1081,6 +1155,7 @@ impl Resolver {
             socket_owners: crate::proc::SocketOwners::new(),
             by_local: HashMap::new(),
             owners: HashMap::new(),
+            connecting: std::collections::VecDeque::new(),
             refreshed_at: stale,
             cache_cleared_at: stale,
             generation: 0,
@@ -1120,6 +1195,37 @@ impl Resolver {
         self.read_sockets();
     }
 
+    /// the executables behind outbound flows, from the sockets that sent them. an
+    /// answer is for its own flow alone and never names the app of another packet
+    fn look_up(&mut self, flows: &[PacketFlow]) -> Vec<Option<String>> {
+        self.refresh_if_stale(std::time::Duration::from_secs(1));
+        let sockets = sockets::dump_for_flows(flows);
+        let (tcp, udp): (Vec<_>, Vec<_>) = sockets.iter().partition(|socket| socket.is_tcp());
+        let udp = index_by_local(udp);
+        let inodes: Vec<_> = flows
+            .iter()
+            .map(|&(source, source_port, destination, destination_port, protocol)| {
+                let (local, remote) = ((source, source_port), (destination, destination_port));
+                match protocol {
+                    Protocol::Tcp => tcp.iter().find(|socket| socket.connects(local, remote)).map(|socket| socket.inode),
+                    Protocol::Udp => inode_at(&udp, local),
+                }
+            })
+            .map(|inode| inode.map(u64::from))
+            .collect();
+        let unowned = inodes.iter().flatten().filter(|inode| !self.owners.contains_key(inode)).copied().collect();
+        let hints = self.owners.values().chain(&self.connecting).copied();
+        let found = crate::proc::find_owners(unowned, hints);
+        for &pid in found.values() {
+            if !self.connecting.contains(&pid) {
+                self.connecting.truncate(31);
+                self.connecting.push_front(pid);
+            }
+        }
+        self.owners.extend(found);
+        inodes.iter().map(|inode| self.cache.resolve(*self.owners.get(inode.as_ref()?)?)).collect()
+    }
+
     /// dump the sockets and look up the owner of each. a packet waits on this,
     /// so an inode no holder was found for before is searched for again too:
     /// it may be the very socket the packet came from. the owners the last
@@ -1136,14 +1242,8 @@ impl Resolver {
         self.refreshed_at = std::time::Instant::now();
     }
 
-    /// the exact local address first, then a wildcard-bound socket on the port
     fn inode_for(&self, local: (IpAddr, u16)) -> Option<u32> {
-        let addr = local.0.to_canonical();
-        let any_v4 = IpAddr::from([0u8; 4]);
-        let any_v6 = IpAddr::from([0u8; 16]);
-        // a socket bound to [::] without v6only also receives ipv4
-        let candidates: &[IpAddr] = if addr.is_ipv4() { &[addr, any_v4, any_v6] } else { &[addr, any_v6] };
-        candidates.iter().find_map(|candidate| self.by_local.get(&(*candidate, local.1)).copied())
+        inode_at(&self.by_local, local)
     }
 
     fn cached_exe(&mut self, local: (IpAddr, u16)) -> Option<String> {
@@ -1162,9 +1262,9 @@ impl Resolver {
 #[cfg(test)]
 mod packet_tests {
     use super::{
-        attribution_timeout_verdict, index_by_local, parse_tuple, pass_gap, portless_verdict,
-        publish_attribution, ruleset,
-        table_script, Enforce, Outcome, Resolver, RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
+        attribution_timeout_verdict, drained_wait, index_by_local, parse_tuple, pass_gap,
+        portless_verdict, publish_attribution, ruleset, table_script, Enforce, Outcome, Resolver,
+        RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
     };
     use crate::sockets::SockInfo;
     use iris_core::{AppId, Direction, Endpoint, FirewallMode, Protocol, RuleScope};
@@ -1291,6 +1391,18 @@ mod packet_tests {
     }
 
     #[test]
+    fn a_settled_packet_is_answered_before_the_queue_is_waited_on() {
+        use std::time::Duration;
+        let recheck = Some(Duration::from_millis(25));
+        assert_eq!(drained_wait(true, None, false), Some(Duration::ZERO));
+        assert_eq!(drained_wait(true, Some(Duration::from_millis(9)), true), Some(Duration::ZERO));
+        assert_eq!(drained_wait(false, Some(Duration::ZERO), true), Some(Duration::from_millis(1)));
+        assert_eq!(drained_wait(false, Some(Duration::from_secs(1)), true), recheck);
+        assert_eq!(drained_wait(false, None, true), recheck);
+        assert_eq!(drained_wait(false, None, false), None);
+    }
+
+    #[test]
     fn rejects_noninitial_ipv4_fragments() {
         let mut packet = vec![0u8; 24];
         packet[0] = 0x45;
@@ -1362,6 +1474,34 @@ mod packet_tests {
     }
 
     #[test]
+    fn a_new_flow_is_named_by_the_socket_that_sent_it() {
+        let v4 = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let listener = std::net::TcpListener::bind((v4, 0)).unwrap();
+        let remote = listener.local_addr().unwrap();
+        let plain = std::net::TcpStream::connect(remote).unwrap();
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let udp_flow = |port: u16| (v4, port, v4, 53, Protocol::Udp);
+        let (tcp_port, udp_port) = (plain.local_addr().unwrap().port(), udp.local_addr().unwrap().port());
+
+        let mut resolver = Resolver::new();
+        let apps = resolver.look_up(&[
+            (v4, tcp_port, v4, remote.port(), Protocol::Tcp),
+            udp_flow(udp_port),
+            // the listener is on this port, but it opened no connection
+            (v4, remote.port(), v4, 9, Protocol::Tcp),
+            // the port of a connection to somewhere else, as a NAT rule leaves it
+            (v4, tcp_port, v4, 9, Protocol::Tcp),
+            // the ports are taken, by sockets of the other protocol
+            udp_flow(remote.port()),
+            (v4, udp_port, v4, remote.port(), Protocol::Tcp),
+        ]);
+        let this = std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy().into_owned();
+        let named: Vec<bool> = apps.iter().map(|app| app.as_deref() == Some(this.as_str())).collect();
+        assert_eq!(named, [true, true, false, false, false, false]);
+        assert_eq!(apps.iter().flatten().count(), 2);
+    }
+
+    #[test]
     fn mapped_and_wildcard_v6_sockets_attribute_ipv4_packets() {
         let socket = |local: (IpAddr, u16), inode: u32| SockInfo {
             protocol: Protocol::Tcp,
@@ -1378,6 +1518,8 @@ mod packet_tests {
             socket(("::ffff:192.0.2.10".parse().unwrap(), 5000), 11),
             socket((IpAddr::from([0u8; 16]), 6000), 12),
         ];
+        assert!(sockets[0].connects(("192.0.2.10".parse().unwrap(), 5000), (Ipv4Addr::LOCALHOST.into(), 443)));
+        assert!(!sockets[0].connects(("192.0.2.10".parse().unwrap(), 5000), (Ipv4Addr::LOCALHOST.into(), 80)));
         let mut resolver = Resolver::new();
         resolver.by_local = index_by_local(&sockets);
         assert_eq!(resolver.inode_for(("192.0.2.10".parse().unwrap(), 5000)), Some(11));

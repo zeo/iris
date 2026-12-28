@@ -4,6 +4,7 @@
 //! of the Windows IP Helper tables: the connection view reads the tuples and the
 //! inode (to find the owning pid), and the byte monitor diffs the counters.
 
+use crate::fw::PacketFlow;
 use crate::netlink::{self, NlSocket, NLM_F_DUMP, NLM_F_REQUEST};
 use iris_core::Protocol;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -57,6 +58,13 @@ impl SockInfo {
     pub fn is_listener(&self) -> bool {
         self.is_tcp() && self.state == TCP_LISTEN as u8
     }
+
+    /// whether its two ends are these. an IPv6 socket that talks to an IPv4 host
+    /// lists both as mapped addresses
+    pub fn connects(&self, local: (IpAddr, u16), remote: (IpAddr, u16)) -> bool {
+        let plain = |(addr, port): (IpAddr, u16)| (addr.to_canonical(), port);
+        (plain(self.local), plain(self.remote)) == (plain(local), plain(remote))
+    }
 }
 
 /// dump every TCP and UDP socket (v4 and v6). a family/proto whose dump fails is
@@ -68,6 +76,30 @@ pub fn dump() -> Vec<SockInfo> {
 /// dump sockets used to attribute a queued packet, including TCP listeners
 pub fn dump_for_attribution() -> Vec<SockInfo> {
     dump_with_tcp_states(TCP_STATES)
+}
+
+/// the sockets that may have sent these packets. a TCP socket is asked for by its
+/// four-tuple, which a packet rewritten by NAT does not carry; a UDP socket need
+/// not have a remote end, so all of them are listed
+pub fn dump_for_flows(flows: &[PacketFlow]) -> Vec<SockInfo> {
+    let mut out = Vec::new();
+    let ids: Vec<TcpId> = flows
+        .iter()
+        .filter(|flow| flow.4 == Protocol::Tcp)
+        .map(|flow| TcpId {
+            local: (flow.0, flow.1),
+            remote: (flow.2, flow.3),
+            interface: 0,
+            cookie: NO_COOKIE,
+        })
+        .collect();
+    if let Err(e) = NlSocket::open(NETLINK_INET_DIAG).and_then(|sock| lookup_tcp(&sock, &ids, &mut out)) {
+        tracing::debug!("TCP socket lookups failed: {e}");
+    }
+    if ids.len() < flows.len() {
+        dump_udp(&mut out);
+    }
+    out
 }
 
 fn dump_with_tcp_states(tcp_state_mask: u32) -> Vec<SockInfo> {
@@ -327,7 +359,7 @@ fn lookup_answer(
                 .first()
                 .and_then(|&family| parse_msg(family, Protocol::Tcp, payload));
             Ok(socket.filter(|socket| {
-                id.is_some_and(|id| (socket.local, socket.remote) == (id.local, id.remote))
+                id.is_some_and(|id| socket.connects(id.local, id.remote))
                     && !socket.is_listener()
                     && u32::from(socket.state) != TCP_TIME_WAIT
             }))

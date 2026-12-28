@@ -32,7 +32,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Monitor {
     stop: Arc<AtomicBool>,
@@ -867,7 +867,43 @@ fn account_udp(
 struct DnsSniffer {
     fd: OwnedFd,
     map: DnsMap,
+    asked: Lookups,
     buf: Vec<u8>,
+}
+
+/// the lookups this host sent and has no answer to yet. anyone who can reach
+/// the host can send it a packet from port 53, so an answer names an address
+/// only when it matches one of these
+#[derive(Default)]
+struct Lookups {
+    waiting: HashMap<Lookup, (String, Instant)>,
+}
+
+/// who asked, from which port, which server, and the query's id
+type Lookup = (IpAddr, u16, IpAddr, u16);
+
+impl Lookups {
+    const CAP: usize = 4096;
+    const LIFETIME: Duration = Duration::from_secs(15);
+
+    fn sent(&mut self, lookup: Lookup, name: String, now: Instant) {
+        if self.waiting.len() >= Self::CAP {
+            self.waiting.retain(|_, (_, at)| now.duration_since(*at) < Self::LIFETIME);
+        }
+        if self.waiting.len() < Self::CAP {
+            self.waiting.insert(lookup, (name, now));
+        }
+    }
+
+    fn answered(&mut self, lookup: &Lookup, name: &str, now: Instant) -> bool {
+        let expected = self.waiting.get(lookup).is_some_and(|(asked, at)| {
+            asked.eq_ignore_ascii_case(name) && now.duration_since(*at) < Self::LIFETIME
+        });
+        if expected {
+            self.waiting.remove(lookup);
+        }
+        expected
+    }
 }
 
 impl DnsSniffer {
@@ -889,28 +925,34 @@ impl DnsSniffer {
             return Err(std::io::Error::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        // keep only dns responses in the kernel so recv wakes for those alone
+        // keep only dns in the kernel so recv wakes for that alone
         // instead of every packet on the host; best effort, the userspace parse
         // still guards the payload if the kernel ever refuses the program
         attach_dns_filter(&fd);
         Ok(DnsSniffer {
             fd,
             map,
+            asked: Lookups::default(),
             buf: vec![0u8; 4096],
         })
     }
 
-    /// read the responses waiting on the socket, up to [`Self::BATCH`]; poll
+    /// read the packets waiting on the socket, up to [`Self::BATCH`]; poll
     /// reports the socket again if more are left
     fn drain(&mut self) {
         for _ in 0..Self::BATCH {
-            // SAFETY: buf is a live, writable buffer of the length passed
+            // SAFETY: an all-zero sockaddr_ll is valid
+            let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            let mut from_len = std::mem::size_of_val(&from) as libc::socklen_t;
+            // SAFETY: buf and from are live and writable for the lengths passed
             let n = unsafe {
-                libc::recv(
+                libc::recvfrom(
                     self.fd.as_raw_fd(),
                     self.buf.as_mut_ptr().cast(),
                     self.buf.len(),
                     0,
+                    (&raw mut from).cast(),
+                    &mut from_len,
                 )
             };
             if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -920,12 +962,13 @@ impl DnsSniffer {
             if n <= 0 {
                 return;
             }
-            parse_dns_packet(&self.buf[..n as usize], &self.map);
+            let outgoing = from.sll_pkttype == libc::PACKET_OUTGOING;
+            parse_dns_packet(&self.buf[..n as usize], outgoing, &mut self.asked, &self.map);
         }
     }
 }
 
-/// attach a classic-BPF program that passes only UDP packets sourced from port
+/// attach a classic-BPF program that passes only UDP packets to or from port
 /// 53 (IPv4 and IPv6), dropping everything else before it is copied to userspace.
 ///
 /// the socket sees every link type at once (loopback, ethernet, wifi, tun), so
@@ -952,17 +995,21 @@ fn attach_dns_filter(fd: &std::os::fd::OwnedFd) {
     let prog = [
         i(0x28, 0, 0, (SKF_AD_OFF + SKF_AD_PROTOCOL) as u32), // A = ethertype
         i(0x15, 1, 0, 0x0000_0800),                          // IPv4 -> ipv4 block
-        i(0x15, 7, 12, 0x0000_86dd),                         // IPv6 -> ipv6 block else drop
+        i(0x15, 9, 16, 0x0000_86dd),                         // IPv6 -> ipv6 block else drop
         i(0x30, 0, 0, (SKF_NET_OFF + 9) as u32),             // A = ipv4 protocol
-        i(0x15, 0, 10, 0x0000_0011),                         // UDP? else drop
+        i(0x15, 0, 14, 0x0000_0011),                         // UDP? else drop
         i(0x28, 0, 0, (SKF_NET_OFF + 6) as u32),             // A = flags+frag offset
-        i(0x45, 8, 0, 0x0000_1fff),                          // fragment? drop
+        i(0x45, 12, 0, 0x0000_1fff),                         // fragment? drop
         i(0xb1, 0, 0, (SKF_NET_OFF) as u32),                 // X = IPv4 header length
         i(0x48, 0, 0, (SKF_NET_OFF) as u32),                 // A = udp source port
-        i(0x15, 4, 5, 0x0000_0035),                          // port 53? accept else drop
+        i(0x15, 8, 0, 0x0000_0035),                          // port 53? accept
+        i(0x48, 0, 0, (SKF_NET_OFF + 2) as u32),             // A = udp destination port
+        i(0x15, 6, 7, 0x0000_0035),                          // port 53? accept else drop
         i(0x30, 0, 0, (SKF_NET_OFF + 6) as u32),             // A = ipv6 next header
-        i(0x15, 0, 3, 0x0000_0011),                          // UDP? else drop
+        i(0x15, 0, 5, 0x0000_0011),                          // UDP? else drop
         i(0x28, 0, 0, (SKF_NET_OFF + 40) as u32),            // A = udp source port
+        i(0x15, 2, 0, 0x0000_0035),                          // port 53? accept
+        i(0x28, 0, 0, (SKF_NET_OFF + 42) as u32),            // A = udp destination port
         i(0x15, 0, 1, 0x0000_0035),                          // port 53? accept else drop
         i(0x06, 0, 0, 0x0004_0000),                          // accept (256k)
         i(0x06, 0, 0, 0x0000_0000),                          // drop
@@ -988,30 +1035,53 @@ fn attach_dns_filter(fd: &std::os::fd::OwnedFd) {
     }
 }
 
-/// parse an IPv4 or IPv6 UDP DNS response
-fn parse_dns_packet(pkt: &[u8], dns_map: &DnsMap) {
-    let udp = match pkt.first().map(|byte| byte >> 4) {
+/// note an IPv4 or IPv6 UDP DNS query this host sends, and learn from the
+/// response to it
+fn parse_dns_packet(pkt: &[u8], outgoing: bool, asked: &mut Lookups, dns_map: &DnsMap) {
+    let (source, destination, udp) = match pkt.first().map(|byte| byte >> 4) {
         Some(4) if pkt.len() >= 20 => {
             let ihl = ((pkt[0] & 0x0f) as usize) * 4;
             if pkt[9] != libc::IPPROTO_UDP as u8 || pkt.len() < ihl + 8 {
                 return;
             }
-            &pkt[ihl..]
+            (ipv4_at(pkt, 12), ipv4_at(pkt, 16), &pkt[ihl..])
         }
         Some(6) if pkt.len() >= 48 => {
             if pkt[6] != libc::IPPROTO_UDP as u8 {
                 return;
             }
-            &pkt[40..]
+            (ipv6_at(pkt, 8), ipv6_at(pkt, 24), &pkt[40..])
         }
         _ => return,
     };
-    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
-    if src_port != 53 {
+    let source_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
+    let message = &udp[8..];
+    if message.len() < 12 {
         return;
     }
-    let payload = &udp[8..];
-    parse_dns_message(payload, dns_map);
+    let id = u16::from_be_bytes([message[0], message[1]]);
+    let response = message[2] & 0x80 != 0;
+    let Some(name) = read_name(message, 12).0 else { return };
+    let now = Instant::now();
+    if outgoing && !response && destination_port == 53 {
+        asked.sent((source, source_port, destination, id), name, now);
+    } else if response
+        && source_port == 53
+        && asked.answered(&(destination, destination_port, source, id), &name, now)
+    {
+        parse_dns_message(message, dns_map);
+    }
+}
+
+fn ipv4_at(pkt: &[u8], at: usize) -> IpAddr {
+    IpAddr::from([pkt[at], pkt[at + 1], pkt[at + 2], pkt[at + 3]])
+}
+
+fn ipv6_at(pkt: &[u8], at: usize) -> IpAddr {
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&pkt[at..at + 16]);
+    IpAddr::from(octets)
 }
 
 fn parse_dns_message(msg: &[u8], dns_map: &DnsMap) {
@@ -1277,6 +1347,58 @@ mod tests {
         m
     }
 
+    /// the query [`a_response`] answers
+    fn a_query() -> Vec<u8> {
+        let mut query = a_response(1, &[]);
+        query.truncate(12 + 17);
+        query[2] = 0x01;
+        query[3] = 0x00;
+        query[7] = 0;
+        query
+    }
+
+    /// `message` in an IPv4 UDP packet
+    fn packet(from: ([u8; 4], u16), to: ([u8; 4], u16), message: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[9] = libc::IPPROTO_UDP as u8;
+        packet[12..16].copy_from_slice(&from.0);
+        packet[16..20].copy_from_slice(&to.0);
+        packet.extend(from.1.to_be_bytes());
+        packet.extend(to.1.to_be_bytes());
+        packet.extend([0; 4]);
+        packet.extend(message);
+        packet
+    }
+
+    #[test]
+    fn a_name_is_learned_only_from_the_answer_to_a_lookup_this_host_sent() {
+        let (host, server, stranger) = (([10, 0, 0, 2], 40_000), ([10, 0, 0, 1], 53), ([10, 0, 0, 9], 53));
+        let address = [192, 0, 2, 77];
+        let answer = a_response(1, &address);
+        let learned = |packets: &[(Vec<u8>, bool)]| {
+            let (map, mut asked) = (dns::new_map(), Lookups::default());
+            for (packet, outgoing) in packets {
+                parse_dns_packet(packet, *outgoing, &mut asked, &map);
+            }
+            dns::lookup(&map, &IpAddr::from(address))
+        };
+        let query = (packet(host, server, &a_query()), true);
+        let reply = (packet(server, host, &answer), false);
+        assert_eq!(learned(&[query.clone(), reply.clone()]).as_deref(), Some("example.com"));
+        assert_eq!(learned(std::slice::from_ref(&reply)), None, "nobody asked");
+        assert_eq!(learned(&[query.clone(), (packet(stranger, host, &answer), false)]), None);
+        assert_eq!(learned(&[query.clone(), (packet(server, (host.0, 40_001), &answer), false)]), None);
+        let mut other_id = answer.clone();
+        other_id[1] ^= 1;
+        assert_eq!(learned(&[query.clone(), (packet(server, host, &other_id), false)]), None);
+        let mut other_name = answer.clone();
+        other_name[13] = b'x';
+        assert_eq!(learned(&[query.clone(), (packet(server, host, &other_name), false)]), None);
+        // a query that came in from the network is not one of ours
+        assert_eq!(learned(&[(query.0, false), reply]), None);
+    }
+
     // needs CAP_NET_RAW for the packet socket and the right to bind port 53,
     // so it passes trivially where either is refused (unprivileged CI). the
     // loop has only the sniffer to wait on, so a response must wake it
@@ -1304,6 +1426,7 @@ mod tests {
             })
         };
         let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(&a_query(), server.local_addr().unwrap()).unwrap();
         let answer = IpAddr::from([192, 0, 2, 77]);
         server
             .send_to(

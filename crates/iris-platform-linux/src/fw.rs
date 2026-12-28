@@ -600,6 +600,9 @@ fn verdict_loop(
     let mut unresolved: Vec<UnresolvedPacket> = Vec::new();
     let mut decisions = Vec::new();
     let mut next_resolve = std::time::Instant::now();
+    // a pass over the waiting packets dumps every socket, so passes keep apart
+    // however many packets come in
+    let mut resolve_floor = next_resolve;
     let mut notified: HashSet<String> = HashSet::new();
     let mut seen_revision = revision.load(Ordering::Acquire);
     let mut next_held_scan = std::time::Instant::now();
@@ -616,6 +619,7 @@ fn verdict_loop(
             // packet is dropped at the timeout with no prompt ever raised. one
             // live dump per tick covers every packet still waiting this pass.
             let mut tried_live = false;
+            let mut fresh = false;
             let mut waiting = Vec::with_capacity(unresolved.len());
             for packet in unresolved.drain(..) {
                 let mut decision = decide(packet.flow, dir, &rules, &mut resolver);
@@ -624,16 +628,22 @@ fn verdict_loop(
                     resolver.refresh_live();
                     decision = decide(packet.flow, dir, &rules, &mut resolver);
                 }
+                let waited = now.duration_since(packet.since);
+                let local = match dir {
+                    Direction::Outbound => (packet.flow.0, packet.flow.1),
+                    Direction::Inbound => (packet.flow.2, packet.flow.3),
+                };
+                // the dump just taken shows nothing on this port, and a socket that
+                // is not there yet has no use for the packet: a scan of closed
+                // ports must not fill the queue that real connections wait in
+                let closed_port = dir == Direction::Inbound && resolver.inode_for(local).is_none();
                 if let Some(decision) = decision {
                     decisions.push((packet.message, decision));
-                } else if now.duration_since(packet.since) >= std::time::Duration::from_millis(1500)
-                {
-                    let local = match dir {
-                        Direction::Outbound => (packet.flow.0, packet.flow.1),
-                        Direction::Inbound => (packet.flow.2, packet.flow.3),
-                    };
-                    let (inode, pid) = resolver.attribution_owner(local);
-                    tracing::warn!(?dir, ?local, ?inode, ?pid, "unable to attribute queued connection");
+                } else if closed_port || waited >= std::time::Duration::from_millis(1500) {
+                    if !closed_port {
+                        let (inode, pid) = resolver.attribution_owner(local);
+                        tracing::warn!(?dir, ?local, ?inode, ?pid, "unable to attribute queued connection");
+                    }
                     decisions.push((
                         packet.message,
                         PacketDecision::Verdict(attribution_timeout_verdict(
@@ -641,11 +651,19 @@ fn verdict_loop(
                         )),
                     ));
                 } else {
+                    // ownership can lag a new socket's first packet by a few
+                    // milliseconds, so a packet that just came in is looked at again soon
+                    fresh |= waited < std::time::Duration::from_millis(150);
                     waiting.push(packet);
                 }
             }
             unresolved = waiting;
-            next_resolve = now + std::time::Duration::from_millis(250);
+            let done = std::time::Instant::now();
+            resolve_floor = done + pass_gap(done.duration_since(now));
+            next_resolve = match fresh {
+                true => resolve_floor,
+                false => resolve_floor.max(now + std::time::Duration::from_millis(250)),
+            };
         }
         let current_revision = revision.load(Ordering::Acquire);
         if !held.is_empty() && (current_revision != seen_revision || now >= next_held_scan) {
@@ -718,7 +736,12 @@ fn verdict_loop(
                         if nfq.verdict(message).is_err() {
                             worker_failed = true;
                         }
-                    } else if let Some(decision) = decide_soon(flow, dir, &rules, &resolver) {
+                    } else if let Some(decision) = decide(
+                        flow,
+                        dir,
+                        &rules,
+                        &mut resolver.lock().unwrap_or_else(|error| error.into_inner()),
+                    ) {
                         decisions.push((message, decision));
                     } else {
                         unresolved.push(UnresolvedPacket {
@@ -726,12 +749,11 @@ fn verdict_loop(
                             flow,
                             since: now,
                         });
-                        if unresolved.len() == 1 {
-                            next_resolve = now;
-                        }
+                        next_resolve = resolve_floor;
                     }
                 } else {
-                    message.set_verdict(nfq::Verdict::Accept);
+                    let mode = rules.lock().unwrap_or_else(|error| error.into_inner()).mode;
+                    message.set_verdict(portless_verdict(mode, message.get_payload()));
                     if nfq.verdict(message).is_err() {
                         worker_failed = true;
                     }
@@ -856,29 +878,42 @@ fn attribution_timeout_verdict(mode: FirewallMode) -> nfq::Verdict {
     }
 }
 
-/// decide a fresh packet, giving a socket that is still being created a few
-/// short live retries. the resolver is released while sleeping so the other
-/// direction's thread keeps deciding
-fn decide_soon(
-    flow: PacketFlow,
-    dir: Direction,
-    rules: &Arc<Mutex<RuleMap>>,
-    resolver: &Mutex<Resolver>,
-) -> Option<PacketDecision> {
-    let lock = || resolver.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(decision) = decide(flow, dir, rules, &mut lock()) {
-        return Some(decision);
-    }
-    // socket ownership can lag the first queued SYN by a few milliseconds
-    for _ in 0..6 {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        let mut resolver = lock();
-        resolver.refresh_live();
-        if let Some(decision) = decide(flow, dir, rules, &mut resolver) {
-            return Some(decision);
+/// how long to leave between two passes over the waiting packets: enough that
+/// they take at most a quarter of the verdict thread's time
+fn pass_gap(took: std::time::Duration) -> std::time::Duration {
+    (took * 3).max(std::time::Duration::from_millis(25))
+}
+
+/// what to do with a packet that has no TCP or UDP ports, so no app to ask
+/// about. lockdown lets nothing off the machine, apart from the IPv6 messages
+/// that keep a link up. ask mode drops what an app can open a socket for or a
+/// packet it cannot read, and lets ping, IGMP and tunnels through, as they
+/// belong to the system rather than to a program
+fn portless_verdict(mode: FirewallMode, packet: &[u8]) -> nfq::Verdict {
+    const DCCP: u8 = 33;
+    const ICMPV6: u8 = 58;
+    const SCTP: u8 = 132;
+    const UDP_LITE: u8 = 136;
+    let transport = match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= 20 && u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff == 0 => {
+            Some((packet[9], packet.get(((packet[0] & 0x0f) as usize) * 4..).unwrap_or_default()))
         }
-    }
-    None
+        Some(6) if packet.len() >= 40 => ipv6_transport(packet, packet[6], 40)
+            .map(|(next, offset)| (next, packet.get(offset..).unwrap_or_default())),
+        _ => None,
+    };
+    let accept = match (mode, transport) {
+        (FirewallMode::Notify, _) => true,
+        // multicast listener reports, router and neighbor discovery
+        (FirewallMode::Lockdown, Some((ICMPV6, body))) => {
+            matches!(body.first(), Some(130..=137 | 143))
+        }
+        (FirewallMode::Lockdown, _) | (FirewallMode::Ask, None) => false,
+        (FirewallMode::Ask, Some((next, _))) => {
+            !is_l4(next) && !matches!(next, DCCP | SCTP | UDP_LITE)
+        }
+    };
+    if accept { nfq::Verdict::Accept } else { nfq::Verdict::Drop }
 }
 
 fn decide(
@@ -990,10 +1025,10 @@ fn protocol(value: u8) -> Option<Protocol> {
     }
 }
 
+/// the first header that is not an IPv6 extension, and where it starts
 fn ipv6_transport(pkt: &[u8], mut next: u8, mut offset: usize) -> Option<(u8, usize)> {
     loop {
         match next {
-            value if is_l4(value) => return Some((value, offset)),
             0 | 43 | 60 => {
                 let header = pkt.get(offset..offset + 2)?;
                 next = header[0];
@@ -1013,7 +1048,7 @@ fn ipv6_transport(pkt: &[u8], mut next: u8, mut offset: usize) -> Option<(u8, us
                 next = header[0];
                 offset = offset.checked_add((header[1] as usize + 2) * 4)?;
             }
-            _ => return None,
+            _ => return Some((next, offset)),
         }
         if offset > pkt.len() {
             return None;
@@ -1127,7 +1162,8 @@ impl Resolver {
 #[cfg(test)]
 mod packet_tests {
     use super::{
-        attribution_timeout_verdict, index_by_local, parse_tuple, publish_attribution, ruleset,
+        attribution_timeout_verdict, index_by_local, parse_tuple, pass_gap, portless_verdict,
+        publish_attribution, ruleset,
         table_script, Enforce, Outcome, Resolver, RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
     };
     use crate::sockets::SockInfo;
@@ -1206,6 +1242,52 @@ mod packet_tests {
         let (_, source, _, destination, protocol) = parse_tuple(&packet).unwrap();
         assert_eq!((source, destination), (1234, 443));
         assert_eq!(protocol, Protocol::Tcp);
+    }
+
+    #[test]
+    fn packets_without_ports_follow_the_mode() {
+        use FirewallMode::{Ask, Lockdown, Notify};
+        let v4 = |protocol: u8| {
+            let mut packet = [0u8; 28];
+            packet[0] = 0x45;
+            packet[9] = protocol;
+            packet
+        };
+        let v6 = |kind: u8| {
+            // behind a hop-by-hop header, as multicast listener reports are sent
+            let mut packet = [0u8; 56];
+            packet[0] = 0x60;
+            packet[40] = 58;
+            packet[48] = kind;
+            packet
+        };
+        let accepts = |mode, packet: &[u8]| {
+            assert!(parse_tuple(packet).is_none());
+            portless_verdict(mode, packet) == nfq::Verdict::Accept
+        };
+        for protocol in [1, 2, 33, 47, 50, 132, 136] {
+            assert!(accepts(Notify, &v4(protocol)));
+            assert!(!accepts(Lockdown, &v4(protocol)), "{protocol}");
+        }
+        for (protocol, asks_no_one) in [(1, true), (2, true), (47, true), (50, true), (33, false), (132, false), (136, false)] {
+            assert_eq!(accepts(Ask, &v4(protocol)), asks_no_one, "{protocol}");
+        }
+        assert!(accepts(Lockdown, &v6(135)), "neighbor discovery");
+        assert!(!accepts(Lockdown, &v6(128)), "ping");
+        assert!(accepts(Ask, &v6(128)));
+        // cut short, or a later fragment
+        assert!(!accepts(Ask, &[0x45; 4]));
+        assert!(!accepts(Ask, &[]));
+        let mut fragment = v4(17);
+        fragment[7] = 1;
+        assert!(!accepts(Ask, &fragment));
+    }
+
+    #[test]
+    fn passes_over_waiting_packets_leave_time_for_verdicts() {
+        use std::time::Duration;
+        assert_eq!(pass_gap(Duration::from_millis(1)), Duration::from_millis(25));
+        assert_eq!(pass_gap(Duration::from_millis(40)), Duration::from_millis(120));
     }
 
     #[test]

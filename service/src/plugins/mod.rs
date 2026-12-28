@@ -14,51 +14,58 @@ pub mod supervisor;
 
 use crate::engine::Engine;
 use iris_store::Store;
-use proxy::{OutOfProcEnricher, PluginLink};
+use proxy::OutOfProcEnricher;
 use registry::EnrichmentRegistry;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use supervisor::Supervisor;
+use supervisor::{PluginRuntime, Supervisor};
 
-/// routes panel fetches to the plugins the user let show one. gated at build
-/// time: a plugin without the `ui:panel` grant is simply absent here.
-pub struct PanelHub {
-    links: HashMap<String, Arc<PluginLink>>,
+/// the plugins this engine started, for the requests that reach one: a panel
+/// fetch, and a change to what the user lets it do
+pub struct PluginHub {
+    runtimes: Vec<Arc<PluginRuntime>>,
 }
 
-impl PanelHub {
+impl PluginHub {
     /// blocking (a plugin round-trip); run on a blocking thread
     pub fn panel(&self, id: &str) -> Result<iris_core::Panel, String> {
-        let link = self
-            .links
-            .get(id)
+        let runtime = self
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == id && runtime.panel_granted() && !runtime.is_revoked())
             .ok_or_else(|| "no panel for that plugin".to_string())?;
-        link.panel()
+        runtime
+            .link
+            .panel()
             .ok_or_else(|| "the plugin has no panel right now".to_string())
+    }
+
+    /// stop `id` if the consent on file no longer covers what it runs with
+    pub fn follow_consent(&self, id: &str, store: &Mutex<Store>) {
+        let consent = store.lock().unwrap_or_else(|e| e.into_inner()).plugin_grant(id);
+        for runtime in self.runtimes.iter().filter(|runtime| runtime.id == id) {
+            runtime.follow(consent.as_ref());
+        }
     }
 }
 
 /// build the enrichment registry (first-party enrichers plus a proxy for every
-/// enabled out-of-process plugin), the panel hub, and the supervisor that runs
+/// enabled out-of-process plugin), the plugin hub, and the supervisor that runs
 /// those plugins.
 pub fn build(
     store: Arc<Mutex<Store>>,
     engine: Engine,
-) -> (Arc<EnrichmentRegistry>, Arc<PanelHub>, Supervisor) {
+) -> (Arc<EnrichmentRegistry>, Arc<PluginHub>, Supervisor) {
     let mut registry = EnrichmentRegistry::new();
     registry.register(Box::new(builtin::NetworkScope));
     registry.register(Box::new(builtin::Geo::new()));
     registry.register(Box::new(builtin::Watchlist::new()));
 
     let runtimes = supervisor::plan(&store);
-    let mut links = HashMap::new();
     for rt in &runtimes {
         registry.register(Box::new(OutOfProcEnricher::new(rt.link.clone())));
-        if rt.panel_granted() {
-            links.insert(rt.id.clone(), rt.link.clone());
-        }
     }
 
+    let hub = PluginHub { runtimes: runtimes.clone() };
     let supervisor = Supervisor::new(runtimes, store, engine);
-    (Arc::new(registry), Arc::new(PanelHub { links }), supervisor)
+    (Arc::new(registry), Arc::new(hub), supervisor)
 }

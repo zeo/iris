@@ -960,6 +960,9 @@ fn signed(app: &iris_core::AppId) -> bool {
 
 /// an app file that no longer exists, as after an update that moved it
 pub(crate) fn app_is_gone(path: &str) -> bool {
+    if iris_core::is_network_path(path) {
+        return false;
+    }
     let path = std::path::Path::new(path);
     path.is_absolute() && !path.exists()
 }

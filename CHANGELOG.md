@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Only the installed Iris app, or an account with the rule grant, can answer a connection prompt or set the data plan. Any program in the session could before, the one being asked about included.
+- Turning a plugin off, or taking back something it was allowed, stops it at once instead of at the next start of the engine.
+- An update keeps the old version's allow only for the direction you allowed, and only between folders that differ in a version number, so `app1` and `app2` count as two programs.
+- Windows: a signature made with a certificate Windows knows to be revoked no longer counts.
+
+### Fixed
+- Linux: lockdown also blocks what is not TCP or UDP, such as ping, and ask mode no longer lets SCTP, DCCP and UDP-Lite through without asking.
+- Linux: packets sent to closed ports no longer hold up new connections.
+- Linux: a host name is learned only from the answer to a lookup this machine made, so nobody else can put a false name on an address.
+- Windows: a signature is read again from the file before it lets an app connect, so swapping the file behind a remembered answer gains nothing.
+- Windows: programs on a network share are not opened for their icon or signature, which signed in to that server.
+- Windows: closing a connection from the app no longer works on programs running as administrator or another account, unless the rule grant is on.
+- Windows: setup checks the real Program Files folder before it registers the engine, not the one named in its environment.
+- A plugin can't get around its message limits by reconnecting, a history request is held to 400 days, and `--grant-rules` needs an explicit true or false.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

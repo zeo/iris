@@ -228,12 +228,12 @@ pub(crate) async fn run_engine(stop: impl std::future::Future<Output = ()>) -> a
     paths::secure_state()?;
     let engine = Engine::new();
     let store = Arc::new(Mutex::new(open_store()));
-    let (enrich, panels, supervisor) = plugins::build(store.clone(), engine.clone());
+    let (enrich, plugin_hub, supervisor) = plugins::build(store.clone(), engine.clone());
     let rules = open_rules(&store)?;
     monitor::spawn(engine.clone(), rules.clone(), store.clone(), enrich.clone());
     let history = store.clone();
     let ended = tokio::select! {
-        r = server::serve(engine, rules.clone(), store.clone(), enrich, panels) => r,
+        r = server::serve(engine, rules.clone(), store.clone(), enrich, plugin_hub) => r,
         r = server::serve_admin(rules.clone(), store) => r,
         r = supervisor.serve() => r,
         r = watch_rules(rules) => r,

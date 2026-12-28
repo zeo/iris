@@ -87,6 +87,20 @@ pub fn image_path_of(pid: u32) -> Option<String> {
     Some(s)
 }
 
+/// whether `pid` runs the program at `program`, a path with no links in it
+pub fn runs_program(pid: u32, program: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let running = format!("/proc/{pid}/exe");
+    let same_file = match (fs::metadata(&running), fs::metadata(program)) {
+        (Ok(running), Ok(program)) => (running.dev(), running.ino()) == (program.dev(), program.ino()),
+        _ => false,
+    };
+    // an update replaces the file under a program that is still running
+    same_file
+        || fs::read_link(&running)
+            .is_ok_and(|link| link.to_string_lossy().strip_suffix(" (deleted)").map(Path::new) == Some(program))
+}
+
 /// an AppImage identity claimed by a process's `APPDIR`/`APPIMAGE` environment.
 /// the values are attacker-controllable, so the caller must still confirm
 /// `appdir` is a real AppImage mount (`is_appimage_mount`) before trusting it.

@@ -94,6 +94,19 @@ impl AppId {
     }
 }
 
+/// whether a Windows path names a file on another machine. merely looking at one
+/// signs in to that machine as whoever looks, so a path someone else chose must
+/// not be opened. a mapped drive is the user's own choice and does not count
+pub fn is_network_path(path: &str) -> bool {
+    let mut path = path.chars().map(|c| if c == '/' { '\\' } else { c });
+    if !cfg!(windows) || path.next() != Some('\\') || path.next() != Some('\\') {
+        return false;
+    }
+    // \\?\c:\ is a local file, while \\?\UNC\server\ is a remote one
+    let rest: String = path.take(4).collect();
+    !(rest.starts_with(r"?\") && rest.ends_with(':'))
+}
+
 /// an application retained in the durable Protect inventory
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownApp {
@@ -280,5 +293,20 @@ mod app_id_tests {
         return "/opt/iris/app";
         #[cfg(not(windows))]
         return _path;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod network_path_tests {
+    use super::is_network_path;
+
+    #[test]
+    fn a_file_on_another_machine_is_told_from_a_local_one() {
+        for path in [r"\\server\share\a.exe", "//server/share/a.exe", r"\\?\unc\server\share\a.exe", r"\\1.2.3.4\a"] {
+            assert!(is_network_path(path), "{path}");
+        }
+        for path in [r"c:\apps\a.exe", r"\\?\c:\apps\a.exe", r"\apps\a.exe", "system", ""] {
+            assert!(!is_network_path(path), "{path}");
+        }
     }
 }

@@ -50,6 +50,8 @@ pub use etw::Monitor;
 pub use netevent::DeniedConnection as PendingConnection;
 #[cfg(windows)]
 pub use network::current_network;
+
+pub use proc::runs_program;
 #[cfg(windows)]
 pub use sign::{original_name, signer};
 #[cfg(windows)]

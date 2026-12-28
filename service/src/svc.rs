@@ -114,14 +114,14 @@ fn run_service() -> anyhow::Result<()> {
     let history = store.clone();
     let ended = rt.block_on(async {
         let engine = Engine::new();
-        let (enrich, panels, supervisor) = crate::plugins::build(store.clone(), engine.clone());
+        let (enrich, plugin_hub, supervisor) = crate::plugins::build(store.clone(), engine.clone());
         crate::monitor::spawn(engine.clone(), rules.clone(), store.clone(), enrich.clone());
         tokio::select! {
             r = supervisor.serve() => {
                 tracing::error!("plugin host ended: {r:?}");
                 Ended::Failed
             }
-            r = server::serve(engine, rules.clone(), store.clone(), enrich, panels) => {
+            r = server::serve(engine, rules.clone(), store.clone(), enrich, plugin_hub) => {
                 match r {
                     Err(e) => {
                         tracing::error!("serve loop failed: {e}");

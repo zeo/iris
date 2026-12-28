@@ -1,13 +1,16 @@
 //! who signed a program, checked by windows itself. a name or a folder can be
 //! borrowed; a signature that verifies against the file's own bytes cannot
 
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
+use windows::core::{HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CERT_E_REVOCATION_FAILURE, CRYPT_E_NO_REVOCATION_CHECK, CRYPT_E_REVOCATION_OFFLINE, HWND, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Security::Cryptography::{CertGetNameStringW, CERT_CONTEXT, CERT_NAME_SIMPLE_DISPLAY_TYPE};
 use windows::Win32::Security::WinTrust::{
     WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
-    WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_REVOCATION_CHECKS, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+    WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
     WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -18,9 +21,21 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// the name on the certificate that signed `path`, when windows accepts the
 /// signature and the file still matches it. reads the whole file, so callers
-/// cache the answer. revocation is not checked: that needs the network, which
-/// may be the very thing being decided
+/// cache the answer. a certificate windows already knows to be revoked counts
+/// for nothing. it is not asked to look that up, since that needs the network,
+/// which may be the very thing being decided
 pub fn signer(path: &str) -> Option<String> {
+    match verify(path, WTD_REVOKE_WHOLECHAIN) {
+        Ok(name) => name,
+        // nothing is cached about this certificate, or the cache is out of date
+        Err(CRYPT_E_NO_REVOCATION_CHECK | CRYPT_E_REVOCATION_OFFLINE | CERT_E_REVOCATION_FAILURE) => {
+            verify(path, WTD_REVOKE_NONE).ok().flatten()
+        }
+        Err(_) => None,
+    }
+}
+
+fn verify(path: &str, revocation: WINTRUST_DATA_REVOCATION_CHECKS) -> Result<Option<String>, HRESULT> {
     let file_path = wide(path);
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -30,10 +45,15 @@ pub fn signer(path: &str) -> Option<String> {
     let mut data = WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
+        fdwRevocationChecks: revocation,
         dwUnionChoice: WTD_CHOICE_FILE,
         dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_DISABLE_MD2_MD4,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL
+            | WTD_DISABLE_MD2_MD4
+            | match revocation {
+                WTD_REVOKE_NONE => WTD_REVOCATION_CHECK_NONE,
+                _ => WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            },
         ..Default::default()
     };
     data.Anonymous.pFile = &mut file;
@@ -41,11 +61,11 @@ pub fn signer(path: &str) -> Option<String> {
     unsafe {
         // no window: an invalid handle keeps every prompt off
         let window = HWND(INVALID_HANDLE_VALUE.0);
-        let trusted = WinVerifyTrust(window, &mut action, (&raw mut data).cast()) == 0;
-        let name = if trusted { signer_name(&data) } else { None };
+        let answer = HRESULT(WinVerifyTrust(window, &mut action, (&raw mut data).cast()));
+        let name = answer.is_ok().then(|| signer_name(&data));
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(window, &mut action, (&raw mut data).cast());
-        name
+        name.ok_or(answer)
     }
 }
 

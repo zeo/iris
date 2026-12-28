@@ -174,15 +174,14 @@ pub fn peer_euid(stream: &Stream) -> io::Result<u32> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer uid unavailable"))
 }
 
-/// return the process id attached to a Windows named-pipe peer
-#[cfg(windows)]
+/// return the process id at the other end
 pub fn peer_pid(stream: &Stream) -> io::Result<u32> {
     use interprocess::local_socket::traits::StreamCommon;
 
-    stream
-        .peer_creds()?
-        .pid()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer pid unavailable"))
+    let pid = stream.peer_creds()?.pid();
+    #[cfg(not(windows))]
+    let pid = pid.and_then(|pid| u32::try_from(pid).ok());
+    pid.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer pid unavailable"))
 }
 
 /// Keep a session's reads independent of its writes. A partially read frame must

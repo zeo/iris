@@ -57,6 +57,9 @@ pub fn install() -> anyhow::Result<()> {
         .parse::<u32>()
         .map_err(|_| anyhow::anyhow!("PKEXEC_UID is invalid"))?;
     paths::record_desktop_uid(desktop_uid)?;
+    if let Err(error) = paths::record_app(&source_exe) {
+        tracing::warn!("prompts can only be answered with a rule grant: {error}");
+    }
     paths::secure_state()?;
     install_geo_db(&source_exe)?;
     install_engine(&source_exe)?;

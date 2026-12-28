@@ -122,13 +122,16 @@ Linux), with a `plugin.json` that lists the capabilities it wants and the exact
 hosts it needs to reach.
 
 Nothing runs until you review that list in the Plugins tab and enable the plugin.
-Enabling needs the same permission as a rule change. Turning one off does not.
+Enabling needs the same permission as a rule change. Turning one off does not, and
+stops it at once.
 
 The engine sandboxes each plugin. On Windows it runs under a low-integrity token
 with every privilege removed, and the Filtering Platform limits it to the hosts
 you approved. On Linux it runs as an unprivileged account with capped resources
 and its own nftables rules. All Linux plugins share that account, but each has its
-own network access. A plugin that lists no hosts gets no network.
+own network access. A plugin that lists no hosts gets no network. One that lists a
+host by name can also ask your DNS server for any name, which is enough to pass
+small amounts of data out, so enable only plugins you trust.
 
 Plugins can't change firewall rules. They can propose one, which waits in Protect
 until you accept it. A plugin's tab is made of data that Iris draws itself, so

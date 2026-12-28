@@ -174,6 +174,39 @@ pub fn sid_of_process(pid: u32) -> std::io::Result<String> {
     }
 }
 
+/// whether `pid` runs elevated. one whose token cannot be read counts as such
+#[cfg(windows)]
+pub fn is_elevated(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        if opened.is_err() {
+            return true;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        read.is_err() || elevation.TokenIsElevated != 0
+    }
+}
+
 #[cfg(windows)]
 pub fn sid_to_string(sid: windows::Win32::Security::PSID) -> std::io::Result<String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};

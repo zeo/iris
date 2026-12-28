@@ -33,6 +33,11 @@ fn icon_uris_keep_mime_padding_and_large_payloads() {
 pub fn app_icon(path: String) -> Option<String> {
     #[cfg(windows)]
     {
+        // the engine reports what every account runs, and asking the shell about a
+        // file on someone's share would sign this user in to that server
+        if iris_core::is_network_path(&path) {
+            return None;
+        }
         let png = win::extract_png(&path)?;
         icon_uri(&png, PNG_PREFIX)
     }

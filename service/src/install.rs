@@ -85,17 +85,32 @@ pub fn install() -> anyhow::Result<()> {
 
 fn secure_service_exe() -> anyhow::Result<std::path::PathBuf> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    let roots: Vec<std::path::PathBuf> = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .filter_map(|root| std::path::PathBuf::from(root).canonicalize().ok())
-        .collect();
-    if roots.iter().any(|root| exe.starts_with(root)) {
+    if program_files().iter().any(|root| exe.starts_with(root)) {
         return Ok(exe);
     }
     anyhow::bail!(
         "refusing to register a SYSTEM service from a user-writable path; install Iris per-machine first"
     )
+}
+
+/// the folders only administrators can write programs to, from windows itself: an
+/// elevated run inherits its environment from whoever started it, so
+/// `%ProgramFiles%` can name any folder
+fn program_files() -> Vec<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+
+    [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86]
+        .iter()
+        .filter_map(|folder| unsafe {
+            let path = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None).ok()?;
+            let text = path.to_string();
+            CoTaskMemFree(Some(path.0.cast()));
+            std::path::PathBuf::from(text.ok()?).canonicalize().ok()
+        })
+        .collect()
 }
 
 /// tell the SCM to restart the engine on failure (5s, 10s, then 30s backoff,

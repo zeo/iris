@@ -33,6 +33,40 @@ pub fn rules_file() -> PathBuf {
     data_dir().join("rules.json")
 }
 
+/// where the app this engine came with may be: a folder above it once
+/// installed, or beside it in a development build
+fn apps_near(engine: &std::path::Path) -> Vec<PathBuf> {
+    let name = format!("iris{}", std::env::consts::EXE_SUFFIX);
+    let folders = engine.ancestors().skip(1).take(2);
+    folders.filter_map(|folder| folder.join(&name).canonicalize().ok()).collect()
+}
+
+/// the app whose user this engine answers to
+pub fn app_files() -> Vec<PathBuf> {
+    let engine = std::env::current_exe().and_then(|engine| engine.canonicalize());
+    #[allow(unused_mut)]
+    let mut apps = engine.map(|engine| apps_near(&engine)).unwrap_or_default();
+    // the service runs a copy of the engine from a folder of its own there
+    #[cfg(target_os = "linux")]
+    apps.extend(std::fs::read_to_string(app_path_file()).ok().map(PathBuf::from));
+    apps
+}
+
+#[cfg(target_os = "linux")]
+fn app_path_file() -> PathBuf {
+    data_dir().join("app.path")
+}
+
+/// remember the app that `engine` is being installed from
+#[cfg(target_os = "linux")]
+pub fn record_app(engine: &std::path::Path) -> std::io::Result<()> {
+    let engine = engine.canonicalize()?;
+    match apps_near(&engine).first().and_then(|app| app.to_str()) {
+        Some(app) => std::fs::write(app_path_file(), app),
+        None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the Iris app is not beside its engine")),
+    }
+}
+
 /// the history database
 pub fn store_file() -> PathBuf {
     data_dir().join("iris.db")
@@ -438,5 +472,31 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(all(test, has_platform))]
+mod app_tests {
+    use super::apps_near;
+
+    #[test]
+    fn finds_the_app_above_an_installed_engine_and_beside_a_built_one() {
+        let root = std::env::temp_dir().join(format!("iris-apps-{}", std::process::id()));
+        let app = root.join(format!("iris{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(root.join("engine/deeper")).unwrap();
+        std::fs::write(&app, "").unwrap();
+        let app = app.canonicalize().unwrap();
+        for engine in ["engine/iris-engine", "iris-engine"] {
+            assert_eq!(apps_near(&root.join(engine)).first(), Some(&app), "{engine}");
+        }
+        assert!(apps_near(&root.join("engine/deeper/iris-engine")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_process_runs_only_its_own_program() {
+        let own = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert!(crate::platform::runs_program(std::process::id(), &own));
+        assert!(!crate::platform::runs_program(std::process::id(), &own.with_file_name("iris.exe")));
     }
 }

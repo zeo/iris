@@ -36,6 +36,19 @@ if you want it.
   Program Files (or `/usr` or `/opt` on Linux) never runs an installer from the
   user's profile.
 
+## Known limits
+
+These follow from how Iris works and are not vulnerabilities on their own:
+
+- A rule belongs to a program's path. Something already running as you can use the
+  network through a program you allowed, for example by loading code into it. On
+  Linux it can also mount a look-alike of an AppImage you allowed.
+- The elevation prompt names the Iris engine, not the change it will make.
+- Download caps pause for anti-cheats by process name, so a program renamed to one
+  pauses them too. Iris shows a notice when they pause. Firewall rules stay on.
+- On Linux, ask mode lets ping, IGMP and tunnels such as IPsec through without
+  asking, since they have no port that names an app. Lockdown blocks them.
+
 ## Supported versions
 
 Fixes land on the latest release. There are no long-term support branches while

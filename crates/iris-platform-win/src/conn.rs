@@ -29,11 +29,14 @@ unsafe fn process_session(pid: u32) -> Option<u32> {
 
 /// terminate an established TCP connection matching the tuple. IPv4 only, since
 /// SetTcpEntry has no v6 form. returns true if a matching connection was killed.
+/// it has to be in the caller's session, and `may_end` says whether the caller
+/// has a say over the process that owns it
 pub fn kill_connection(
     local_port: u16,
     remote: IpAddr,
     remote_port: u16,
     caller_session: u32,
+    may_end: impl Fn(u32) -> bool,
 ) -> bool {
     let IpAddr::V4(rip) = remote else {
         return false;
@@ -51,7 +54,7 @@ pub fn kill_connection(
                 && r.dwRemoteAddr == want_remote
                 && port(r.dwRemotePort) == remote_port
             {
-                if process_session(r.dwOwningPid) != Some(caller_session) {
+                if process_session(r.dwOwningPid) != Some(caller_session) || !may_end(r.dwOwningPid) {
                     return false;
                 }
                 let mut row: MIB_TCPROW_LH = std::mem::zeroed();

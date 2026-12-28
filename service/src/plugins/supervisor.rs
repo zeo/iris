@@ -17,7 +17,7 @@ use iris_ipc::ServerMessage;
 use iris_store::{PluginGrant, Store};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::select;
@@ -125,11 +125,40 @@ pub struct PluginRuntime {
     pub link: Arc<PluginLink>,
     token: String,
     alerts_emitted: AtomicU32,
+    /// kept here rather than with the connection, or reconnecting would reset it
+    output_rate: Mutex<OutputRate>,
+    /// the user took back what this runtime was started with, so it stays down
+    /// until the engine reads the new consent at its next start
+    revoked: AtomicBool,
     #[cfg(has_platform)]
     child: Mutex<Option<crate::platform::RestrictedChild>>,
 }
 
 impl PluginRuntime {
+    fn new(dir: PathBuf, manifest: Manifest, grant: PluginGrant) -> Self {
+        let link = Arc::new(PluginLink::new(
+            manifest.id.clone(),
+            target_kinds(&manifest, &grant),
+        ));
+        #[cfg(has_platform)]
+        let token = crate::platform::random_token();
+        #[cfg(not(has_platform))]
+        let token = String::new();
+        PluginRuntime {
+            id: manifest.id.clone(),
+            manifest,
+            grant,
+            dir,
+            link,
+            token,
+            alerts_emitted: AtomicU32::new(0),
+            output_rate: Mutex::new(OutputRate::new()),
+            revoked: AtomicBool::new(false),
+            #[cfg(has_platform)]
+            child: Mutex::new(None),
+        }
+    }
+
     fn effective_caps(&self) -> Vec<String> {
         // the grant is the user-approved subset; never exceed the manifest
         self.grant
@@ -138,6 +167,10 @@ impl PluginRuntime {
             .filter(|c| self.manifest.declares(c))
             .cloned()
             .collect()
+    }
+
+    fn output_rate(&self) -> std::sync::MutexGuard<'_, OutputRate> {
+        self.output_rate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// whether the user consented to this plugin showing a panel tab
@@ -156,14 +189,47 @@ impl PluginRuntime {
             .collect()
     }
 
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    /// stop the plugin now and keep it stopped: its connection is dropped, it
+    /// cannot register again, and its process is killed
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.link.detach_current();
+        #[cfg(has_platform)]
+        drop(self.child.lock().unwrap_or_else(|e| e.into_inner()).take());
+        tracing::info!(plugin = %self.id, "plugin stopped, its consent was withdrawn");
+    }
+
+    /// apply the consent now on file to the running plugin: one that lost
+    /// anything it was started with stops
+    pub fn follow(&self, consent: Option<&PluginGrant>) {
+        let within = |had: Vec<String>, now: &[String]| had.iter().all(|item| now.contains(item));
+        let kept = consent.is_some_and(|consent| {
+            consent.enabled
+                && within(self.effective_caps(), &consent.caps)
+                && within(self.effective_egress(), &consent.egress)
+        });
+        if !kept && !self.is_revoked() {
+            self.revoke();
+        }
+    }
+
     #[cfg(has_platform)]
     fn spawn(&self) {
+        // held while starting, so a revocation either comes first or finds the child
+        let mut running = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_revoked() {
+            return;
+        }
         let exe = self.manifest.entry_path(&self.dir);
         let env = vec![(iris_ipc::plugin::TOKEN_ENV.to_string(), self.token.clone())];
         match crate::platform::spawn_restricted(&exe, &env) {
             Ok(child) => {
                 tracing::info!(plugin = %self.id, "plugin started");
-                *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                *running = Some(child);
             }
             Err(e) => tracing::error!(plugin = %self.id, "could not start plugin: {e}"),
         }
@@ -274,25 +340,7 @@ pub fn plan(store: &Arc<Mutex<Store>>) -> Vec<Arc<PluginRuntime>> {
                 continue;
             }
         };
-        let link = Arc::new(PluginLink::new(
-            manifest.id.clone(),
-            target_kinds(&manifest, &grant),
-        ));
-        #[cfg(has_platform)]
-        let token = crate::platform::random_token();
-        #[cfg(not(has_platform))]
-        let token = String::new();
-        runtimes.push(Arc::new(PluginRuntime {
-            id: manifest.id.clone(),
-            manifest,
-            grant,
-            dir,
-            link,
-            token,
-            alerts_emitted: AtomicU32::new(0),
-            #[cfg(has_platform)]
-            child: Mutex::new(None),
-        }));
+        runtimes.push(Arc::new(PluginRuntime::new(dir, manifest, grant)));
     }
     runtimes
 }
@@ -499,6 +547,9 @@ impl Supervisor {
             let mut last_start = now_ms();
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
+                if rt.is_revoked() {
+                    return;
+                }
                 if rt.is_alive() {
                     if now_ms().saturating_sub(last_start) > HEALTHY_MS {
                         failures = 0;
@@ -562,6 +613,11 @@ impl Supervisor {
             .await;
             return Ok(());
         };
+        // a revocation between the check above and here found nothing to drop
+        if rt.is_revoked() {
+            rt.link.detach(session);
+            return Ok(());
+        }
         let registered = tokio::time::timeout(
             PLUGIN_IO_TIMEOUT,
             transport::write_frame(
@@ -604,6 +660,9 @@ impl Supervisor {
             .find(|r| r.id == id)
             .cloned()
             .ok_or_else(|| "unknown plugin".to_string())?;
+        if rt.is_revoked() {
+            return Err("the user turned this plugin off".to_string());
+        }
         if protocol != PLUGIN_PROTOCOL_VERSION {
             return Err(format!(
                 "protocol mismatch: plugin {protocol}, host {PLUGIN_PROTOCOL_VERSION}"
@@ -641,7 +700,6 @@ impl Supervisor {
         let mut feed = PluginFeed::default();
         let mut next_req: u64 = 1;
         let mut pending: HashMap<u64, Pending> = HashMap::new();
-        let mut output_rate = OutputRate::new();
         let mut reap_pending = tokio::time::interval(Duration::from_secs(1));
         reap_pending.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -702,7 +760,7 @@ impl Supervisor {
                 }
             };
             let Some(msg) = incoming else { break };
-            self.on_plugin_message(rt, granted, msg, &mut feed, &mut pending, &mut output_rate)
+            self.on_plugin_message(rt, granted, msg, &mut feed, &mut pending)
                 .await?;
         }
         Ok(())
@@ -715,7 +773,6 @@ impl Supervisor {
         msg: PluginMessage,
         feed: &mut PluginFeed,
         pending: &mut HashMap<u64, Pending>,
-        output_rate: &mut OutputRate,
     ) -> anyhow::Result<()> {
         match msg {
             PluginMessage::EnrichReply { req, annotations } => {
@@ -737,7 +794,7 @@ impl Supervisor {
                 let annotations = bounded_annotations(annotations);
                 if granted.iter().any(|cap| cap == enrich_cap(&target))
                     && !annotations.is_empty()
-                    && output_rate.allow_enrichment()
+                    && rt.output_rate().allow_enrichment()
                 {
                     self.engine.publish(ServerMessage::Enrichment {
                         target,
@@ -748,7 +805,7 @@ impl Supervisor {
             PluginMessage::RaiseAlert { message } => {
                 if granted.iter().any(|cap| cap == "emit:alerts")
                     && message.len() <= 4096
-                    && output_rate.allow_alert()
+                    && rt.output_rate().allow_alert()
                     && rt.alerts_emitted.fetch_add(1, Ordering::Relaxed) < 1000
                 {
                     // the source is the authenticated plugin name, never trusted
@@ -767,7 +824,7 @@ impl Supervisor {
             }
             PluginMessage::ProposeRule { rule, reason } => {
                 if reason.len() <= 4096
-                    && output_rate.allow_proposal()
+                    && rt.output_rate().allow_proposal()
                     && granted.iter().any(|cap| cap == "emit:rule-proposals")
                 {
                     // recorded for review only; enforcement stays behind the
@@ -876,6 +933,55 @@ mod tests {
         let mut rate = OutputRate::new();
         assert!((0..60).all(|_| rate.allow_alert()));
         assert!(!rate.allow_alert());
+    }
+
+    #[test]
+    fn a_plugin_stops_once_its_consent_covers_less_than_it_runs_with() {
+        use super::{Engine, PluginRuntime, Supervisor, PLUGIN_PROTOCOL_VERSION};
+        use std::sync::{Arc, Mutex};
+
+        let manifest = || Manifest {
+            id: "test".into(),
+            name: "Test".into(),
+            version: "1".into(),
+            description: String::new(),
+            entry: "test.exe".into(),
+            capabilities: vec!["ui:panel".into(), "emit:alerts".into()],
+            egress: vec!["example.com:443".into()],
+        };
+        let consent = |caps: &[&str], egress: &[&str], enabled: bool| PluginGrant {
+            id: "test".into(),
+            caps: caps.iter().map(|cap| cap.to_string()).collect(),
+            egress: egress.iter().map(|host| host.to_string()).collect(),
+            enabled,
+            granted_at: 0,
+        };
+        let full = consent(&["ui:panel"], &["example.com:443"], true);
+        for (now, stays) in [
+            (Some(full.clone()), true),
+            (Some(consent(&["ui:panel", "emit:alerts"], &["example.com:443"], true)), true),
+            (Some(consent(&["emit:alerts"], &["example.com:443"], true)), false),
+            (Some(consent(&["ui:panel"], &[], true)), false),
+            (Some(consent(&["ui:panel"], &["example.com:443"], false)), false),
+            (None, false),
+        ] {
+            let runtime = Arc::new(PluginRuntime::new("plugins/test".into(), manifest(), full.clone()));
+            let (sender, mut requests) = tokio::sync::mpsc::channel(1);
+            runtime.link.attach(sender).unwrap();
+            let store = Arc::new(Mutex::new(iris_store::Store::open_in_memory().unwrap()));
+            let supervisor = Supervisor::new(vec![runtime.clone()], store, Engine::new());
+
+            runtime.follow(now.as_ref());
+            assert_eq!(!runtime.is_revoked(), stays, "{now:?}");
+            assert_eq!(runtime.link.is_connected(), stays);
+            // the connection's loop ends once nobody can send to it
+            let ended = matches!(requests.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected));
+            assert_eq!(!ended, stays);
+            let registers = supervisor
+                .authenticate("test", PLUGIN_PROTOCOL_VERSION, &runtime.token, &[])
+                .is_ok();
+            assert_eq!(registers, stays);
+        }
     }
 
     #[test]

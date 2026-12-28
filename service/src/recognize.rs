@@ -24,6 +24,9 @@ impl Signers {
     /// the file's current fingerprint, or none when it is gone. checking a new
     /// or changed file takes one from `budget`, and gives none once that is out
     pub fn check(&mut self, path: &str, budget: &mut u32) -> Option<Fingerprint> {
+        if iris_core::is_network_path(path) {
+            return None;
+        }
         let meta = std::fs::metadata(path).ok()?;
         let modified = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
         let modified_ms = modified.map_or(0, |since| since.as_millis() as u64);
@@ -39,6 +42,13 @@ impl Signers {
         let current = Fingerprint { size: meta.len(), modified_ms, signer: signer(path) };
         self.files.insert(path.to_owned(), current.clone());
         Some(current)
+    }
+
+    /// the same, read from the file as it is now. size and time can be set back
+    /// after a file is swapped, so a remembered answer must not open the firewall
+    fn recheck(&mut self, path: &str) -> Option<Fingerprint> {
+        self.files.remove(path);
+        self.check(path, &mut 1)
     }
 }
 
@@ -86,19 +96,28 @@ pub fn vouched(app: &AppId, file: &Fingerprint) -> bool {
 }
 
 /// the path with every version number in its folders blanked, so two installs
-/// of one app side by side, `app-1.0.9` and `app-1.0.10`, compare equal
+/// of one app side by side, `app-1.0.9` and `app-1.0.10`, compare equal. a
+/// lone number in a longer name, as in `app1`, tells two programs apart instead
 fn unversioned(path: &str) -> String {
     let file_at = path.rfind(['\\', '/']).map_or(0, |at| at + 1);
     let mut out = String::with_capacity(path.len());
-    let mut in_number = false;
-    for c in path[..file_at].chars() {
-        let part = c.is_ascii_digit() || (in_number && c == '.');
-        if part && !in_number {
+    for folder in path[..file_at].split_inclusive(['\\', '/']) {
+        let name = folder.trim_end_matches(['\\', '/']);
+        let whole = name.strip_prefix('v').unwrap_or(name);
+        if !whole.is_empty() && whole.bytes().all(|byte| byte.is_ascii_digit()) {
             out.push('#');
-        } else if !part {
-            out.push(c);
+            out.push_str(&folder[name.len()..]);
+            continue;
         }
-        in_number = part;
+        let mut rest = folder;
+        while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+            let len = rest[start..].find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len() - start);
+            let number = &rest[start..start + len];
+            out.push_str(&rest[..start]);
+            out.push_str(if number.trim_end_matches('.').contains('.') { "#" } else { number });
+            rest = &rest[start + len..];
+        }
+        out.push_str(rest);
     }
     out.push_str(&path[file_at..]);
     out
@@ -122,8 +141,10 @@ fn inherited(
         .filter(|stored| older(stored.rule.app.as_str()))
         .max_by_key(|stored| stored.id);
     let Some(latest) = latest else {
-        // accepted before ask mode existed, so there is a decision but no rule
-        return match trusted.iter().find(|path| older(path) && same_signer(path)) {
+        // accepted before ask mode existed, so there is a decision but no rule. it
+        // was about connecting out, so letting others connect in is asked about
+        let accepted = direction == Direction::Outbound;
+        return match trusted.iter().find(|path| accepted && older(path) && same_signer(path)) {
             Some(_) => vec![Rule::new(app.clone(), direction, RuleAction::Allow)],
             None => Vec::new(),
         };
@@ -179,9 +200,7 @@ fn answer(
         // and a rule the user switched off means they want to be asked
         return own.enabled && !own.filter_ids.is_empty();
     }
-    let mut unlimited = u32::MAX;
-    let file = signers.check(app.as_str(), &mut unlimited);
-    let signer = file.as_ref().and_then(|file| file.signer.as_deref());
+    let mut file = signers.check(app.as_str(), &mut 1);
 
     let (trusted, signers_before) = {
         let store = store.lock().unwrap_or_else(|error| error.into_inner());
@@ -195,13 +214,22 @@ fn answer(
             .collect();
         (trusted, signers_before)
     };
-    let same_signer = |path: &str| signer.is_some() && signers_before.get(path).map(String::as_str) == signer;
-    let mut adding = inherited(app, direction, &known, &trusted, same_signer);
-    if adding.is_empty() && trust_signed && direction == Direction::Outbound {
-        if let Some(signer) = file.as_ref().filter(|file| vouched(app, file)).and(signer) {
-            let label = Some(format!("{SIGNED_LABEL}{signer}"));
-            adding.push(Rule { label, ..Rule::new(app.clone(), direction, RuleAction::Allow) });
+    let answers = |file: Option<&Fingerprint>| {
+        let signer = file.and_then(|file| file.signer.as_deref());
+        let same_signer = |path: &str| signer.is_some() && signers_before.get(path).map(String::as_str) == signer;
+        let mut adding = inherited(app, direction, &known, &trusted, same_signer);
+        if adding.is_empty() && trust_signed && direction == Direction::Outbound {
+            if let Some(signer) = file.filter(|file| vouched(app, file)).and(signer) {
+                let label = Some(format!("{SIGNED_LABEL}{signer}"));
+                adding.push(Rule { label, ..Rule::new(app.clone(), direction, RuleAction::Allow) });
+            }
         }
+        adding
+    };
+    let mut adding = answers(file.as_ref());
+    if adding.iter().any(|rule| rule.action == RuleAction::Allow) {
+        file = signers.recheck(app.as_str());
+        adding = answers(file.as_ref());
     }
     let Some(standing) = adding.iter().find(|rule| rule.scope.is_whole_app()).cloned() else {
         // only narrower blocks carried over; put them in force, but still ask
@@ -278,6 +306,10 @@ mod tests {
         ));
         assert!(!same(OLD, r"c:\users\a\appdata\local\discord\app-1.0.9035\update.exe"));
         assert!(!same(OLD, r"c:\users\a\downloads\app-1.0.9035\discord.exe"));
+        assert!(same(r"c:\apps\tool\v7\tool.exe", r"c:\apps\tool\v8\tool.exe"));
+        assert!(same("/opt/tool/120/tool", "/opt/tool/121/tool"));
+        assert!(!same(r"c:\ex\app1\tool.exe", r"c:\ex\app2\tool.exe"), "two programs, not two versions");
+        assert!(!same(r"c:\python311\app.exe", r"c:\python312\app.exe"));
         assert!(!same(r"c:\tools\run1.exe", r"c:\tools\run2.exe"), "the file name has to match");
     }
 
@@ -315,9 +347,26 @@ mod tests {
     #[test]
     fn an_app_accepted_before_it_had_rules_carries_over_too() {
         let trusted = [OLD.to_owned()];
-        let from = |same: bool| inherited(&app(NEW), Direction::Inbound, &[], &trusted, |_| same);
-        assert_eq!(actions(from(true)), [RuleAction::Allow]);
-        assert!(from(false).is_empty());
+        let from = |direction, same: bool| inherited(&app(NEW), direction, &[], &trusted, |_| same);
+        assert_eq!(actions(from(Direction::Outbound, true)), [RuleAction::Allow]);
+        assert!(from(Direction::Outbound, false).is_empty());
+        assert!(from(Direction::Inbound, true).is_empty(), "nobody said it may be connected to");
+    }
+
+    #[test]
+    fn a_rule_rests_on_the_file_as_it_is_now() {
+        let path = std::env::temp_dir().join(format!("iris-recheck-{}.exe", std::process::id()));
+        std::fs::write(&path, "swapped").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let mut signers = Signers::default();
+        // what is left once a signed file is swapped and its size and time set back
+        let mut known = signers.check(&path, &mut 1).unwrap();
+        known.signer = Some("Publisher".into());
+        signers.files.insert(path.clone(), known);
+        assert!(signers.check(&path, &mut 0).unwrap().signer.is_some());
+        assert_eq!(signers.recheck(&path).unwrap().signer, None);
+        std::fs::remove_file(&path).unwrap();
+        assert!(signers.check(r"\\server\share\tool.exe", &mut 1).is_none());
     }
 
     #[test]

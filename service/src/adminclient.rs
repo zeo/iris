@@ -131,7 +131,10 @@ fn build_op(args: &[String]) -> anyhow::Result<Op> {
         // the one-time authorization that lets this desktop account change rules
         // afterwards without another prompt
         Some("--grant-rules") => {
-            let granted = !matches!(args.get(1).map(String::as_str), Some("false") | Some("0"));
+            let granted = args
+                .get(1)
+                .and_then(|granted| granted.parse().ok())
+                .context("grant-rules must be true or false")?;
             Ok(Op::Single(ClientMessage::SetRuleGrant { req: 1, granted }))
         }
         Some("--proposal-accept") => {
@@ -283,6 +286,15 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::{build_op, FLAGS};
+
+    #[test]
+    fn a_rule_grant_has_to_be_asked_for_in_full() {
+        let build = |args: &[&str]| build_op(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert!(build(&["--grant-rules", "true"]).is_ok());
+        assert!(build(&["--grant-rules", "false"]).is_ok());
+        assert!(build(&["--grant-rules"]).is_err());
+        assert!(build(&["--grant-rules", "flase"]).is_err());
+    }
 
     #[test]
     fn every_routed_flag_is_one_build_op_knows() {

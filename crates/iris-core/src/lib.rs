@@ -25,6 +25,7 @@ pub use enrich::{
 };
 pub use error::{EngineError, EngineResult};
 pub use model::{
+    is_network_path,
     AdapterKind, AdapterSample, AppId, AppSample, ByteCounts, Conn, ConnState, Direction, Endpoint,
     KnownApp, LiveConnection, ProcSample, Protocol, StatsTick,
 };

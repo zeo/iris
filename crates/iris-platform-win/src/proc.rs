@@ -50,6 +50,13 @@ fn query_image_path(pid: u32) -> Option<String> {
     }
 }
 
+/// whether `pid` runs the program at `program`, a canonical path
+pub fn runs_program(pid: u32, program: &std::path::Path) -> bool {
+    query_image_path(pid)
+        .and_then(|path| std::path::Path::new(&path).canonicalize().ok())
+        .is_some_and(|path| path == program)
+}
+
 /// most image paths fit in 512 UTF-16 units, but long-path-enabled systems allow
 /// far longer; grow to the NTFS maximum once on failure rather than returning
 /// None (which the cache would then remember, leaving the pid unattributed)

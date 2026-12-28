@@ -1,6 +1,6 @@
 use crate::engine::Engine;
 use crate::plugins::registry::EnrichmentRegistry;
-use crate::plugins::PanelHub;
+use crate::plugins::PluginHub;
 use crate::rules::RuleStore;
 use iris_core::{Alert, AlertKind, Direction, Endpoint, Rule, RuleAction, RuleLifetime, RuleScope};
 use iris_ipc::message::{ClientMessage, Health, Reply, ServerMessage, PROTOCOL_VERSION};
@@ -22,7 +22,7 @@ pub async fn serve(
     rules: Arc<Mutex<RuleStore>>,
     store: Arc<Mutex<Store>>,
     enrich: Arc<EnrichmentRegistry>,
-    panels: Arc<PanelHub>,
+    plugins: Arc<PluginHub>,
 ) -> anyhow::Result<()> {
     let listener = transport::listen()?;
     #[cfg(target_os = "linux")]
@@ -66,10 +66,10 @@ pub async fn serve(
         let rules = rules.clone();
         let store = store.clone();
         let enrich = enrich.clone();
-        let panels = panels.clone();
+        let plugins = plugins.clone();
         tokio::spawn(async move {
             let _permit = permit; // held for the session, released on disconnect
-            if let Err(e) = handle(conn, peer, engine, rules, store, enrich, panels).await {
+            if let Err(e) = handle(conn, peer, engine, rules, store, enrich, plugins).await {
                 tracing::debug!("client disconnected: {e}");
             }
         });
@@ -105,6 +105,10 @@ fn authorized_linux_uid(peer: u32, desktop: u32) -> bool {
 pub struct Peer {
     scope: u32,
     account: crate::grant::Account,
+    /// the program at the other end is the Iris app installed with this engine.
+    /// what only the user should answer is taken from nobody else: any program
+    /// they run can open this channel, the one being asked about included
+    is_app: bool,
 }
 
 impl Peer {
@@ -112,6 +116,11 @@ impl Peer {
     /// a recorded grant naming exactly this account and a still-active session
     fn may_manage_rules(&self) -> bool {
         peer_scope_is_active(self.scope) && crate::grant::allows(&self.account)
+    }
+
+    /// whether this peer speaks for the user on what needs no elevation
+    fn may_answer(&self) -> bool {
+        self.is_app || self.may_manage_rules()
     }
 }
 
@@ -123,6 +132,7 @@ fn authorize_peer(stream: &transport::Stream) -> io::Result<Peer> {
         Ok(Peer {
             scope: desktop,
             account: peer,
+            is_app: transport::peer_pid(stream).is_ok_and(is_installed_app),
         })
     } else {
         Err(io::Error::new(
@@ -151,6 +161,7 @@ fn authorize_peer(stream: &transport::Stream) -> io::Result<Peer> {
     Ok(Peer {
         scope: session,
         account: crate::grant::sid_of_process(pid)?,
+        is_app: is_installed_app(pid),
     })
 }
 
@@ -159,7 +170,14 @@ fn authorize_peer(_stream: &transport::Stream) -> io::Result<Peer> {
     Ok(Peer {
         scope: 0,
         account: 0,
+        is_app: true,
     })
+}
+
+/// whether `pid` runs the app this engine came with
+#[cfg(has_platform)]
+fn is_installed_app(pid: u32) -> bool {
+    crate::paths::app_files().iter().any(|app| crate::platform::runs_program(pid, app))
 }
 
 #[cfg(windows)]
@@ -182,7 +200,7 @@ async fn handle(
     rules: Arc<Mutex<RuleStore>>,
     store: Arc<Mutex<Store>>,
     enrich: Arc<EnrichmentRegistry>,
-    panels: Arc<PanelHub>,
+    plugins: Arc<PluginHub>,
 ) -> io::Result<()> {
     let (mut recv, mut send) = transport::split(stream);
 
@@ -371,7 +389,9 @@ async fn handle(
                         reply(&mut send, req, result).await?;
                     }
                     ClientMessage::SetQuota { req, app, limit } => {
-                        let result = if app.is_none() || peer.may_manage_rules() {
+                        // the machine-wide quota only raises alerts, so the app may set it
+                        let allowed = if app.is_none() { peer.may_answer() } else { peer.may_manage_rules() };
+                        let result = if allowed {
                             set_quota(&rules, app, limit).await
                         } else {
                             Reply::Error(NEEDS_ELEVATION.into())
@@ -420,12 +440,7 @@ async fn handle(
                         reply(&mut send, req, Reply::Forgotten(removed)).await?;
                     }
                     ClientMessage::GetUsage { req, mut query } => {
-                        // bound the window so a caller cannot force a scan of the
-                        // entire history (a from=0,to=MAX dump / DoS)
-                        const MAX_WINDOW_MS: u64 = 400 * 86_400_000;
-                        if query.to_ms.saturating_sub(query.from_ms) > MAX_WINDOW_MS {
-                            query.from_ms = query.to_ms.saturating_sub(MAX_WINDOW_MS);
-                        }
+                        (query.from_ms, query.to_ms) = bounded_window(query.from_ms, query.to_ms);
                         // a wide history query can touch many rows; run it on the
                         // blocking pool so it never stalls the reactor or the tick
                         let store = store.clone();
@@ -437,6 +452,7 @@ async fn handle(
                         reply(&mut send, req, Reply::Usage(rows)).await?;
                     }
                     ClientMessage::GetHostUsage { req, app, from_ms, to_ms } => {
+                        let (from_ms, to_ms) = bounded_window(from_ms, to_ms);
                         let store = store.clone();
                         let rows = tokio::task::spawn_blocking(move || {
                             store
@@ -523,6 +539,9 @@ async fn handle(
                         .await;
                         reply(&mut send, req, Reply::Ok).await?;
                     }
+                    ClientMessage::DecideAlert { req, .. } if !peer.may_answer() => {
+                        reply(&mut send, req, Reply::Error("only the Iris app can answer for you".into())).await?;
+                    }
                     ClientMessage::DecideAlert { req, id, action, scope, lifetime } => {
                         let store = store.clone();
                         let rules = rules.clone();
@@ -543,7 +562,7 @@ async fn handle(
                                 Some(AlertKind::NewApp { app, direction, .. }) => {
                                     let path = app.0.clone();
                                     // this command is bounded to one pending alert and
-                                    // the active desktop session. manual rule changes
+                                    // the app in the active desktop session. manual rule changes
                                     // still use the admin endpoint.
                                     //
                                     // under ask-before-connect an Allow has to become
@@ -603,7 +622,7 @@ async fn handle(
                         reply(&mut send, req, result).await?;
                     }
                     ClientMessage::KillConnection { req, local_port, remote_addr, remote_port } => {
-                        let killed = kill_conn(local_port, &remote_addr, remote_port, peer.scope);
+                        let killed = kill_conn(local_port, &remote_addr, remote_port, &peer);
                         let result = if killed {
                             Reply::Ok
                         } else {
@@ -638,8 +657,11 @@ async fn handle(
                             reply(&mut send, req, Reply::Error(NEEDS_ELEVATION.into())).await?;
                         } else {
                             let store = store.clone();
+                            let plugins = plugins.clone();
                             let ok = tokio::task::spawn_blocking(move || {
-                                crate::plugins::supervisor::grant(&store, &id, &caps, &egress, now_ms())
+                                let ok = crate::plugins::supervisor::grant(&store, &id, &caps, &egress, now_ms());
+                                plugins.follow_consent(&id, &store);
+                                ok
                             })
                             .await
                             .unwrap_or(false);
@@ -656,8 +678,11 @@ async fn handle(
                             reply(&mut send, req, Reply::Error(NEEDS_ELEVATION.into())).await?;
                         } else {
                             let store = store.clone();
+                            let plugins = plugins.clone();
                             let ok = tokio::task::spawn_blocking(move || {
-                                crate::plugins::supervisor::set_enabled(&store, &id, enabled)
+                                let ok = crate::plugins::supervisor::set_enabled(&store, &id, enabled);
+                                plugins.follow_consent(&id, &store);
+                                ok
                             })
                             .await
                             .unwrap_or(false);
@@ -671,8 +696,8 @@ async fn handle(
                     }
                     ClientMessage::GetPluginPanel { req, id } => {
                         // a plugin round-trip; keep it off the reactor
-                        let panels = panels.clone();
-                        let result = tokio::task::spawn_blocking(move || panels.panel(&id))
+                        let plugins = plugins.clone();
+                        let result = tokio::task::spawn_blocking(move || plugins.panel(&id))
                             .await
                             .unwrap_or_else(|_| Err("panel fetch failed".into()));
                         let result = match result {
@@ -1207,6 +1232,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// at most the last 400 days of a requested window, so a caller cannot force a
+/// scan of the entire history while the store is locked
+fn bounded_window(from_ms: u64, to_ms: u64) -> (u64, u64) {
+    const MAX_WINDOW_MS: u64 = 400 * 86_400_000;
+    (from_ms.max(to_ms.saturating_sub(MAX_WINDOW_MS)), to_ms)
+}
+
 /// why a prompt answer cannot stand: it may only narrow to the host the
 /// prompt is about, and a lifetime already over would add a rule that is
 /// dropped before it ever applies
@@ -1249,13 +1281,24 @@ fn settle_answer(store: &Store, pending: &[Alert], id: i64, rule: &Rule) {
     }
 }
 
-fn kill_conn(local_port: u16, remote_addr: &str, remote_port: u16, peer_scope: u32) -> bool {
-    #[cfg(has_platform)]
+fn kill_conn(local_port: u16, remote_addr: &str, remote_port: u16, peer: &Peer) -> bool {
+    #[cfg(windows)]
     {
-        match remote_addr.parse() {
-            Ok(ip) => crate::platform::kill_connection(local_port, ip, remote_port, peer_scope),
-            Err(_) => false,
-        }
+        // a session also holds what the user runs as administrator or as someone
+        // else, which a program without those rights could not touch itself
+        let may_end = |pid: u32| {
+            crate::grant::sid_of_process(pid).is_ok_and(|owner| owner == peer.account)
+                && (peer.may_manage_rules() || !crate::grant::is_elevated(pid))
+        };
+        remote_addr.parse().is_ok_and(|ip| {
+            crate::platform::kill_connection(local_port, ip, remote_port, peer.scope, may_end)
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        remote_addr
+            .parse()
+            .is_ok_and(|ip| crate::platform::kill_connection(local_port, ip, remote_port, peer.scope))
     }
     #[cfg(not(has_platform))]
     {

@@ -1176,14 +1176,15 @@ impl Resolver {
             self.refreshed_at = std::time::Instant::now();
         }
         drop(snapshot);
+        // a pid can be another program by now, whether or not the snapshots go on
+        if self.cache_cleared_at.elapsed() >= std::time::Duration::from_secs(30) {
+            self.cache.clear();
+            self.cache_cleared_at = std::time::Instant::now();
+        }
         if snapshot_fresh || self.refreshed_at.elapsed() < max_age {
             return;
         }
         self.read_sockets();
-        if self.cache_cleared_at.elapsed() >= std::time::Duration::from_secs(30) {
-            self.cache.clear();
-            self.cache_cleared_at = self.refreshed_at;
-        }
     }
 
     // force a live sock_diag + inode-owner enumeration, bypassing the published
@@ -1442,6 +1443,29 @@ mod packet_tests {
             resolver.cached_exe(local).as_deref(),
             Some(expected.as_str())
         );
+
+        // a process that became another program loses the old name, though the
+        // snapshots are still fresh
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read _; exec sleep 60"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        resolver.owners.insert(inode as u64, child.id());
+        let shell = resolver.cached_exe(local);
+        drop(child.stdin.take());
+        let started = std::time::Instant::now();
+        while crate::proc::image_path_of(child.id()) == shell && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let program = crate::proc::image_path_of(child.id());
+        resolver.cache_cleared_at -= Duration::from_secs(30);
+        resolver.refresh_if_stale(Duration::from_secs(1));
+        let named = resolver.cached_exe(local);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(shell.is_some() && program.is_some() && program != shell);
+        assert_eq!(named, program);
     }
 
     #[test]

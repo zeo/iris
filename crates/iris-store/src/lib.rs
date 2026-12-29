@@ -345,6 +345,12 @@ impl Store {
     /// loss leaves SQLITE_CORRUPT) set the bad file aside and start fresh, so a
     /// corrupt history never degrades every read and write to a silent no-op.
     fn open_checked(path: &Path) -> rusqlite::Result<Connection> {
+        // the check visits every page in tree order, which a disk that has not
+        // cached the file answers far slower than one read from front to back.
+        // closing a file drops this process's locks on it, so read before opening
+        if let Ok(mut file) = std::fs::File::open(path) {
+            std::io::copy(&mut file, &mut std::io::sink()).ok();
+        }
         let conn = Self::open_file(path)?;
         let ok = conn
             .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))

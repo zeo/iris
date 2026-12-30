@@ -186,16 +186,14 @@ pub(crate) fn engine_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// load the rules and bring enforcement up to its intended state.
+/// bring the enforcement of the loaded rules up to its intended state.
 ///
 /// every host has to go through here, not just `RuleStore::new`: the apps the
 /// user already accepted must be carried forward before ask-before-connect is
 /// switched on, or the catch-all deny would cut off a machine's worth of
 /// software that was working a moment ago.
-pub(crate) fn open_rules(store: &Arc<Mutex<Store>>) -> anyhow::Result<Arc<Mutex<RuleStore>>> {
-    #[allow(unused_mut)]
-    let mut rules = RuleStore::new()?;
-
+#[cfg_attr(not(has_platform), allow(unused_mut))]
+pub(crate) fn open_rules(mut rules: RuleStore, store: &Arc<Mutex<Store>>) -> anyhow::Result<Arc<Mutex<RuleStore>>> {
     #[cfg(has_platform)]
     {
         let store = store.lock().unwrap_or_else(|error| error.into_inner());
@@ -227,9 +225,23 @@ pub(crate) async fn run_engine(stop: impl std::future::Future<Output = ()>) -> a
     std::fs::create_dir_all(paths::plugins_dir())?;
     paths::secure_state()?;
     let engine = Engine::new();
+    // on Linux nothing is filtered until the rules are in, and checking a long
+    // history takes a while, so they go first. until the apps the user accepted
+    // are read from it, those without a rule are held. Windows still has the last
+    // run's filters, which loading the rules replaces, so it reads the history first
+    #[cfg(target_os = "linux")]
+    let rules = {
+        let mut rules = RuleStore::new()?;
+        if rules.mode() == iris_core::FirewallMode::Lockdown {
+            let _ = rules.restore_mode();
+        }
+        rules
+    };
     let store = Arc::new(Mutex::new(open_store()));
     let (enrich, plugin_hub, supervisor) = plugins::build(store.clone(), engine.clone());
-    let rules = open_rules(&store)?;
+    #[cfg(not(target_os = "linux"))]
+    let rules = RuleStore::new()?;
+    let rules = open_rules(rules, &store)?;
     monitor::spawn(engine.clone(), rules.clone(), store.clone(), enrich.clone());
     let history = store.clone();
     let ended = tokio::select! {

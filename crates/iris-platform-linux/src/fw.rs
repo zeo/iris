@@ -480,6 +480,11 @@ impl Wfp {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .trust(paths);
+        // a prompt nobody read yet may be for one of these. the connections still
+        // held ask again on the new revision
+        if let Some(pending) = &self.pending {
+            pending.try_iter().for_each(drop);
+        }
         self.revision.fetch_add(1, Ordering::Release);
     }
 
@@ -1405,7 +1410,7 @@ mod packet_tests {
     use super::{
         attribution_timeout_verdict, drained_wait, index_by_local, parse_tuple, pass_gap,
         portless_verdict, publish_attribution, ruleset, table_script, Connects, Enforce, Outcome,
-        PacketDecision, Resolver, RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
+        PacketDecision, PendingConnection, Resolver, RuleMap, Stop, Wfp, QUEUE_IN, QUEUE_OUT,
     };
     use crate::proc::PidCache;
     use crate::sockets::SockInfo;
@@ -1459,6 +1464,33 @@ mod packet_tests {
         let script = table_script();
         assert!(script.starts_with("table inet iris\ndelete table inet iris\ntable inet iris {"));
         assert!(script.contains(&ruleset()));
+    }
+
+    #[test]
+    fn trusting_apps_takes_back_the_prompts_nobody_read() {
+        let (ask, pending) = mpsc::channel();
+        // dropping it would take out the table of an engine running here
+        let firewall = std::mem::ManuallyDrop::new(Wfp {
+            rules: Arc::default(),
+            revision: Arc::default(),
+            stop: Arc::new(Stop::new().unwrap()),
+            ready_workers: Arc::default(),
+            threads: Vec::new(),
+            next_id: 1.into(),
+            pending: Some(pending),
+            hooked: false,
+        });
+        let remote = endpoint("198.51.100.1", 443, Protocol::Tcp);
+        let app = AppId::from_path("/usr/bin/game");
+        ask.send(PendingConnection { app: app.clone(), remote: remote.clone(), direction: Direction::Outbound }).unwrap();
+        firewall.trust_apps(&["/usr/bin/game".into()]);
+        assert!(firewall.pending.as_ref().unwrap().try_recv().is_err());
+        assert_eq!(
+            firewall.rules.lock().unwrap().lookup(Direction::Outbound, &app.0, &remote),
+            Outcome::Enforce(Enforce::Allow)
+        );
+        // those still held ask again once the revision changes
+        assert_eq!(firewall.revision.load(std::sync::atomic::Ordering::Acquire), 1);
     }
 
     #[test]

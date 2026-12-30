@@ -89,7 +89,7 @@ fn run_service() -> anyhow::Result<()> {
         // the user already accepted reads from it, and that has to happen before
         // ask-before-connect starts denying anything
         let store = std::sync::Arc::new(std::sync::Mutex::new(crate::open_store()));
-        let rules = crate::open_rules(&store)?;
+        let rules = crate::open_rules(crate::rules::RuleStore::new()?, &store)?;
         Ok((rt, store, rules))
     })();
     let (rt, store, rules) = match initialized {

@@ -839,6 +839,9 @@ fn verdict_loop(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            // the answer to a verdict on a packet that is gone: the kernel drops
+            // every waiting one when any program takes out a netfilter chain
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::debug!("NFQUEUE {queue} recv ended: {error}");
                 worker_failed = true;

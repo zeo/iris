@@ -18,6 +18,7 @@ const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const DATA_PAGES: usize = 8;
 const STATE_PAGES: usize = 4;
+const CONNECT_PAGES: usize = 2;
 // perf_event_attr flag bit: wake readers by bytes written, not by sample count
 const PERF_ATTR_WATERMARK: u64 = 1 << 14;
 // _IOW('$', 6, char *) in the generic ioctl encoding (x86, arm, riscv, ...)
@@ -46,6 +47,8 @@ const OWNER_FILTERS: &[&str] = &[
 ];
 const INTERRUPT_CONTEXT: u8 = 0x58;
 const FLOW_FILTERS: &[&str] = &["protocol == 6"];
+const CONNECT_FILTERS: &[&str] = &["protocol == 6 && newstate == 2 && dport != 0"];
+const TCP_SYN_SENT: i32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FlowKey {
@@ -73,7 +76,8 @@ pub struct OwnerListener {
 
 impl OwnerListener {
     pub fn open() -> io::Result<Self> {
-        let (id, fields) = state_event()?;
+        let (id, format) = state_event()?;
+        let fields = Fields::parse(&format)?;
         let rings = open_event_rings(id, OWNER_FILTERS, Wakeup::EachSample, STATE_PAGES)?;
         Ok(Self { rings, fields })
     }
@@ -113,7 +117,8 @@ pub struct FlowListener {
 
 impl FlowListener {
     pub fn open() -> io::Result<Self> {
-        let (id, fields) = state_event()?;
+        let (id, format) = state_event()?;
+        let fields = Fields::parse(&format)?;
         let rings = open_event_rings(id, FLOW_FILTERS, Wakeup::HalfRing, STATE_PAGES)?;
         Ok(Self { rings, fields })
     }
@@ -154,12 +159,70 @@ impl FlowListener {
     }
 }
 
-fn state_event() -> io::Result<(u64, Fields)> {
+/// a process putting a TCP socket on its way to `remote`
+#[derive(Clone, Copy, Debug)]
+pub struct Connect {
+    /// where the kernel keeps the socket, the same until it is freed
+    pub socket: usize,
+    pub pid: u32,
+    /// 0 unless the socket was bound first, as the port is chosen afterwards
+    pub local_port: u16,
+    pub remote: (IpAddr, u16),
+}
+
+/// each connect() to a TCP address, reported before its first packet is built
+pub struct ConnectListener {
+    rings: Vec<PerfRing>,
+    fields: Fields,
+    socket: Field,
+    state: Field,
+}
+
+impl ConnectListener {
+    pub fn open() -> io::Result<Self> {
+        let (id, format) = state_event()?;
+        let field = |name| find_field(&format, name);
+        Ok(Self {
+            fields: Fields::parse(&format)?,
+            socket: field("skaddr")?,
+            state: field("newstate")?,
+            rings: open_event_rings(id, CONNECT_FILTERS, Wakeup::HalfRing, CONNECT_PAGES)?,
+        })
+    }
+
+    /// the ring fds, readable once a ring is half full
+    pub fn fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.rings.iter().map(|ring| ring.fd.as_raw_fd())
+    }
+
+    /// read every waiting connect without blocking
+    pub fn drain(&mut self, mut visit: impl FnMut(Connect)) {
+        for ring in &mut self.rings {
+            ring.drain(|sample| {
+                let Some((pid, raw)) = parse_sample(sample) else {
+                    return;
+                };
+                if read_i32(raw, self.state) != Some(TCP_SYN_SENT) || self.fields.in_interrupt(raw) != Some(false) {
+                    return;
+                }
+                let (Some(key), Some(socket)) = (self.fields.flow(raw), read_array(raw, self.socket)) else {
+                    return;
+                };
+                visit(Connect {
+                    socket: usize::from_ne_bytes(socket),
+                    pid,
+                    local_port: key.local.1,
+                    remote: (key.remote.0.to_canonical(), key.remote.1),
+                });
+            });
+        }
+    }
+}
+
+fn state_event() -> io::Result<(u64, String)> {
     let root = trace_root().ok_or_else(|| io::Error::other("tracefs is unavailable"))?;
     let event = root.join("events/sock/inet_sock_set_state");
-    let id = read_event_id(&event)?;
-    let fields = Fields::parse(&std::fs::read_to_string(event.join("format"))?)?;
-    Ok((id, fields))
+    Ok((read_event_id(&event)?, std::fs::read_to_string(event.join("format"))?))
 }
 
 pub struct DatagramListener {
@@ -568,17 +631,7 @@ struct ExecFields {
 
 impl ExecFields {
     fn parse(format: &str) -> io::Result<Self> {
-        let find = |name| {
-            format
-                .lines()
-                .find_map(|line| parse_field(line, name))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("tracepoint field {name} is missing"),
-                    )
-                })
-        };
+        let find = |name| find_field(format, name);
         Ok(Self {
             filename: find("filename")?,
             pid: find("pid")?,
@@ -600,17 +653,7 @@ impl ExecFields {
 
 impl LengthFields {
     fn parse(format: &str) -> io::Result<Self> {
-        let find = |name| {
-            format
-                .lines()
-                .find_map(|line| parse_field(line, name))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("tracepoint field {name} is missing"),
-                    )
-                })
-        };
+        let find = |name| find_field(format, name);
         Ok(Self {
             family: find("family")?,
             protocol: find("protocol")?,
@@ -633,17 +676,7 @@ impl LengthFields {
 
 impl Fields {
     fn parse(format: &str) -> io::Result<Self> {
-        let find = |name| {
-            format
-                .lines()
-                .find_map(|line| parse_field(line, name))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("tracepoint field {name} is missing"),
-                    )
-                })
-        };
+        let find = |name| find_field(format, name);
         Ok(Self {
             common_flags: find("common_flags")?,
             sport: find("sport")?,
@@ -686,6 +719,12 @@ impl Fields {
             remote: (remote, dport),
         })
     }
+}
+
+fn find_field(format: &str, name: &str) -> io::Result<Field> {
+    format.lines().find_map(|line| parse_field(line, name)).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("tracepoint field {name} is missing"))
+    })
 }
 
 fn parse_field(line: &str, name: &str) -> Option<Field> {
@@ -901,6 +940,26 @@ mod tests {
         assert!(ours.iter().any(|owner| owner.key == outbound));
         assert!(ours.iter().any(|owner| owner.key == inbound));
         assert!(ours.iter().all(|owner| owner.pid == std::process::id()));
+    }
+
+    // needs root and tracefs like the test above
+    #[test]
+    fn connect_listener_names_who_connects_before_the_port_is_chosen() {
+        let _serial = STATE_TRACEPOINT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(mut listener) = ConnectListener::open() else {
+            return;
+        };
+        // make room for the report, whatever other tests connected meanwhile
+        listener.drain(|_| ());
+        let (_server, _client, _accepted, outbound) = loopback_connection();
+        let mut connects = Vec::new();
+        listener.drain(|connect| connects.push(connect));
+        let ours: Vec<_> = connects.iter().filter(|connect| connect.remote == outbound.remote).collect();
+        assert_eq!(ours.len(), 1);
+        assert_eq!((ours[0].pid, ours[0].local_port), (std::process::id(), 0));
+        assert_ne!(ours[0].socket, 0);
     }
 
     #[test]

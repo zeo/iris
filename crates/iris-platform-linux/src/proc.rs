@@ -410,6 +410,11 @@ fn fd_holds_socket(pid: u32, fd: u32, inode: u64) -> bool {
     len > 0 && parse_socket_inode(&link[..len as usize]) == Some(inode)
 }
 
+/// whether `pid` has the socket `inode` open
+pub fn holds_socket(pid: u32, inode: u64) -> bool {
+    !for_each_socket_fd(pid, |_, held| held != inode)
+}
+
 /// call `visit(fd, inode)` for each socket fd `pid` holds, until it returns
 /// false. returns false if the visit stopped the walk early.
 fn for_each_socket_fd(pid: u32, mut visit: impl FnMut(u32, u64) -> bool) -> bool {

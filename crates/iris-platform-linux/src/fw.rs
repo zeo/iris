@@ -12,12 +12,14 @@
 
 use crate::proc::PidCache;
 use crate::sockets;
+use crate::trace::{Connect, ConnectListener};
 use iris_core::{
     AppId, Direction, Endpoint, EngineError, EngineResult, FirewallMode, Protocol, RuleAction,
     RuleScope,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::os::fd::RawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -115,31 +117,33 @@ impl Stop {
         unsafe { libc::write(self.wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
     }
 
-    /// wait until the queue is readable, a stop is requested, or `timeout`
-    /// passes. None waits for one of the first two
+    /// wait until the queue or one of `rings` is readable, a stop is requested,
+    /// or `timeout` passes. None waits for one of the others. false once a ring
+    /// has failed, as it would end every later wait at once
     fn wait_readable(
         &self,
         queue: &impl std::os::fd::AsRawFd,
+        rings: impl Iterator<Item = RawFd>,
         timeout: Option<std::time::Duration>,
-    ) {
+    ) -> bool {
         use std::os::fd::AsRawFd;
-        let mut fds = [
-            libc::pollfd {
-                fd: queue.as_raw_fd(),
+        let mut fds: Vec<libc::pollfd> = [queue.as_raw_fd(), self.wake.as_raw_fd()]
+            .into_iter()
+            .chain(rings)
+            .map(|fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: self.wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            })
+            .collect();
         let timeout = timeout.map_or(-1, |timeout| {
             i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX)
         });
-        // SAFETY: fds is a live array of two pollfd and its length is passed
+        // SAFETY: fds is a live array of pollfd and its length is passed
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        fds[2..]
+            .iter()
+            .all(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0)
     }
 }
 
@@ -617,8 +621,17 @@ fn verdict_loop(
     let mut notified: HashSet<String> = HashSet::new();
     let mut seen_revision = revision.load(Ordering::Acquire);
     let mut next_held_scan = std::time::Instant::now();
+    let mut connects = Connects::default();
+    if dir == Direction::Outbound {
+        connects.listener = ConnectListener::open()
+            .inspect_err(|error| tracing::warn!("cannot tell who connects a shared socket: {error}"))
+            .ok();
+    }
     tracing::info!("firewall verdict thread on queue {queue} ready");
     while !stop.requested() {
+        // a connect is reported before its packet is sent, so this has those of
+        // every packet read so far
+        connects.drain();
         let now = std::time::Instant::now();
         // a new connection's socket nearly always exists by the time its packet is
         // here, and asking for that one takes a fraction of a pass
@@ -626,11 +639,18 @@ fn verdict_loop(
             let (known, new) = std::mem::take(&mut unresolved).into_iter().partition(|packet| packet.looked_up);
             unresolved = known;
             let flows: Vec<PacketFlow> = new.iter().map(|packet: &UnresolvedPacket| packet.flow).collect();
-            let apps = resolver.lock().unwrap_or_else(|error| error.into_inner()).look_up(&flows);
-            let missed = apps.iter().any(Option::is_none);
-            for (packet, app) in new.into_iter().zip(apps) {
-                match app {
-                    Some(exe) => decisions.push((packet.message, decide_for(packet.flow, dir, &rules, &exe))),
+            let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
+            let owners = resolver.look_up(&flows);
+            let missed = owners.iter().any(Option::is_none);
+            for (packet, owner) in new.into_iter().zip(owners) {
+                match owner {
+                    Some(owner) => {
+                        let decision = decide_for(packet.flow, dir, &rules, &owner.exe);
+                        let remote = Some((packet.flow.2, packet.flow.3));
+                        let socket = (owner.inode, owner.pid);
+                        let decision = connects.recheck(decision, packet.flow, socket, remote, &rules, &mut resolver.cache);
+                        decisions.push((packet.message, decision));
+                    }
                     None => unresolved.push(UnresolvedPacket { looked_up: true, ..packet }),
                 }
             }
@@ -667,7 +687,11 @@ fn verdict_loop(
                 // is not there yet has no use for the packet: a scan of closed
                 // ports must not fill the queue that real connections wait in
                 let closed_port = dir == Direction::Inbound && resolver.inode_for(local).is_none();
-                if let Some(decision) = decision {
+                if let Some(mut decision) = decision {
+                    if let (Direction::Outbound, (Some(inode), Some(pid))) = (dir, resolver.attribution_owner(local)) {
+                        let socket = (inode.into(), pid);
+                        decision = connects.recheck(decision, packet.flow, socket, None, &rules, &mut resolver.cache);
+                    }
                     decisions.push((packet.message, decision));
                 } else if closed_port || waited >= std::time::Duration::from_millis(1500) {
                     if !closed_port {
@@ -803,7 +827,11 @@ fn verdict_loop(
                     .then(|| next_look.saturating_duration_since(std::time::Instant::now()));
                 let waiting = !held.is_empty() || !unresolved.is_empty();
                 let recheck = drained_wait(!decisions.is_empty(), turn, waiting);
-                stop.wait_readable(&nfq, recheck);
+                let rings = connects.listener.iter().flat_map(ConnectListener::fds);
+                if !stop.wait_readable(&nfq, rings, recheck) {
+                    tracing::warn!("cannot tell who connects a shared socket: the tracepoint failed");
+                    connects.listener = None;
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
@@ -1131,6 +1159,111 @@ fn is_l4(proto: u8) -> bool {
     proto == libc::IPPROTO_TCP as u8 || proto == libc::IPPROTO_UDP as u8
 }
 
+/// the TCP connects the kernel reported lately, for a socket that several
+/// programs hold. /proc shows who has it open but not who connects it, so a
+/// blocked program could connect one that an allowed program handed it
+#[derive(Default)]
+struct Connects {
+    listener: Option<ConnectListener>,
+    /// the last connect of each socket, oldest first
+    recent: VecDeque<(std::time::Instant, Connect)>,
+    /// flows dropped for the app that connected them, by socket inode. the kernel
+    /// sends their first packet again for minutes, when that app may be gone
+    refused: HashMap<(PacketFlow, u64), (std::time::Instant, String)>,
+}
+
+impl Connects {
+    fn drain(&mut self) {
+        let Some(listener) = &mut self.listener else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let recent = &mut self.recent;
+        listener.drain(|connect| {
+            // connects read together may be out of order across CPUs, so none of
+            // them replaces another
+            recent.retain(|(seen, earlier)| earlier.socket != connect.socket || *seen == now);
+            recent.push_back((now, connect));
+        });
+        while recent.len() > 512
+            || recent.front().is_some_and(|(seen, _)| now.duration_since(*seen) > std::time::Duration::from_secs(10))
+        {
+            recent.pop_front();
+        }
+    }
+
+    /// turn a decision to let a flow through, or to ask about it, into a drop when
+    /// its socket was connected by another process than the one it is attributed
+    /// to, and one the rules block from there. never loosens a decision. `remote`
+    /// is where the socket itself connects to, None if NAT may have changed it
+    fn recheck(
+        &mut self,
+        decision: PacketDecision,
+        flow: PacketFlow,
+        (inode, owner): (u64, u32),
+        remote: Option<(IpAddr, u16)>,
+        rules: &Mutex<RuleMap>,
+        cache: &mut PidCache,
+    ) -> PacketDecision {
+        if flow.4 != Protocol::Tcp || matches!(decision, PacketDecision::Verdict(nfq::Verdict::Drop)) {
+            return decision;
+        }
+        let blocked = |key: &str| {
+            let map = rules.lock().unwrap_or_else(|error| error.into_inner());
+            map.lookup(Direction::Outbound, key, &remote_of(flow, Direction::Outbound)) == Outcome::Enforce(Enforce::Block)
+        };
+        let now = std::time::Instant::now();
+        if let Some((seen, key)) = self.refused.get_mut(&(flow, inode)) {
+            if blocked(key) {
+                *seen = now;
+                return PacketDecision::Verdict(nfq::Verdict::Drop);
+            }
+        }
+        let plain = |(addr, port): (IpAddr, u16)| (addr.to_canonical(), port);
+        let mut remote = remote.map(plain);
+        let mut others: Vec<(u32, (IpAddr, u16))> = self
+            .recent
+            .iter()
+            .map(|(_, connect)| connect)
+            .filter(|connect| connect.pid != owner && (connect.local_port == 0 || connect.local_port == flow.1))
+            .filter(|connect| remote.is_none_or(|remote| connect.remote == remote))
+            .map(|connect| (connect.pid, connect.remote))
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        for (pid, connected) in others {
+            let Some(exe) = cache.resolve(pid) else {
+                // it is gone, and its sockets with it
+                self.recent.retain(|(_, connect)| connect.pid != pid);
+                continue;
+            };
+            let key = AppId::from_path(&exe).0;
+            if !blocked(&key) || !crate::proc::holds_socket(pid, inode) {
+                continue;
+            }
+            remote = remote.or_else(|| {
+                let sockets = sockets::dump_for_attribution();
+                sockets.iter().find(|socket| u64::from(socket.inode) == inode).map(|socket| plain(socket.remote))
+            });
+            if remote == Some(connected) {
+                self.refused.retain(|_, (seen, _)| now.duration_since(*seen) < std::time::Duration::from_secs(130));
+                if self.refused.len() < 512 {
+                    self.refused.insert((flow, inode), (now, key));
+                }
+                return PacketDecision::Verdict(nfq::Verdict::Drop);
+            }
+        }
+        decision
+    }
+}
+
+/// the process a socket was attributed to
+struct SocketOwner {
+    exe: String,
+    pid: u32,
+    inode: u64,
+}
+
 /// resolves a packet's local endpoint to the owning executable
 struct Resolver {
     cache: PidCache,
@@ -1139,7 +1272,7 @@ struct Resolver {
     owners: HashMap<u64, u32>,
     /// the last processes [`Resolver::look_up`] found, newest first: likely to
     /// connect again, and often done with a connection before a snapshot lists it
-    connecting: std::collections::VecDeque<u32>,
+    connecting: VecDeque<u32>,
     refreshed_at: std::time::Instant,
     cache_cleared_at: std::time::Instant,
     generation: u64,
@@ -1155,7 +1288,7 @@ impl Resolver {
             socket_owners: crate::proc::SocketOwners::new(),
             by_local: HashMap::new(),
             owners: HashMap::new(),
-            connecting: std::collections::VecDeque::new(),
+            connecting: VecDeque::new(),
             refreshed_at: stale,
             cache_cleared_at: stale,
             generation: 0,
@@ -1196,9 +1329,9 @@ impl Resolver {
         self.read_sockets();
     }
 
-    /// the executables behind outbound flows, from the sockets that sent them. an
+    /// the processes behind outbound flows, from the sockets that sent them. an
     /// answer is for its own flow alone and never names the app of another packet
-    fn look_up(&mut self, flows: &[PacketFlow]) -> Vec<Option<String>> {
+    fn look_up(&mut self, flows: &[PacketFlow]) -> Vec<Option<SocketOwner>> {
         self.refresh_if_stale(std::time::Duration::from_secs(1));
         let sockets = sockets::dump_for_flows(flows);
         let (tcp, udp): (Vec<_>, Vec<_>) = sockets.iter().partition(|socket| socket.is_tcp());
@@ -1224,7 +1357,14 @@ impl Resolver {
             }
         }
         self.owners.extend(found);
-        inodes.iter().map(|inode| self.cache.resolve(*self.owners.get(inode.as_ref()?)?)).collect()
+        inodes
+            .into_iter()
+            .map(|inode| {
+                let inode = inode?;
+                let pid = *self.owners.get(&inode)?;
+                Some(SocketOwner { exe: self.cache.resolve(pid)?, pid, inode })
+            })
+            .collect()
     }
 
     /// dump the sockets and look up the owner of each. a packet waits on this,
@@ -1264,14 +1404,16 @@ impl Resolver {
 mod packet_tests {
     use super::{
         attribution_timeout_verdict, drained_wait, index_by_local, parse_tuple, pass_gap,
-        portless_verdict, publish_attribution, ruleset, table_script, Enforce, Outcome, Resolver,
-        RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
+        portless_verdict, publish_attribution, ruleset, table_script, Connects, Enforce, Outcome,
+        PacketDecision, Resolver, RuleMap, Stop, QUEUE_IN, QUEUE_OUT,
     };
+    use crate::proc::PidCache;
     use crate::sockets::SockInfo;
+    use crate::trace::Connect;
     use iris_core::{AppId, Direction, Endpoint, FirewallMode, Protocol, RuleScope};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -1520,9 +1662,73 @@ mod packet_tests {
             (v4, udp_port, v4, remote.port(), Protocol::Tcp),
         ]);
         let this = std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy().into_owned();
-        let named: Vec<bool> = apps.iter().map(|app| app.as_deref() == Some(this.as_str())).collect();
+        let named: Vec<bool> = apps.iter().map(|app| app.as_ref().is_some_and(|app| app.exe == this)).collect();
         assert_eq!(named, [true, true, false, false, false, false]);
         assert_eq!(apps.iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn a_socket_a_blocked_program_connects_is_refused_whoever_it_is_attributed_to() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        let v4 = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let listener = std::net::TcpListener::bind((v4, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = std::net::TcpStream::connect((v4, port)).unwrap();
+        let inode = std::fs::metadata(format!("/proc/self/fd/{}", shared.as_raw_fd())).unwrap().ino();
+        let flow = |to: u16| (v4, shared.local_addr().unwrap().port(), v4, to, Protocol::Tcp);
+        let sleep = |stdin: Stdio| Command::new("sleep").arg("60").stdin(stdin).spawn().unwrap();
+        let mut holder = sleep(OwnedFd::from(shared.try_clone().unwrap()).into());
+        let mut bystander = sleep(Stdio::null());
+        let program = |pid| AppId::from_path(&crate::proc::image_path_of(pid).unwrap()).0;
+        let this = program(std::process::id());
+        let started = std::time::Instant::now();
+        while [holder.id(), bystander.id()].iter().any(|&pid| program(pid) == this) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (rules, key) = (Mutex::new(RuleMap::default()), program(holder.id()));
+        let block = |block: bool| match block {
+            true => rules.lock().unwrap().insert(1, key.clone(), Direction::Outbound, RuleScope::default(), Enforce::Block),
+            false => rules.lock().unwrap().remove_id(1),
+        };
+        let connect = |pid, local_port, to| Connect { socket: 1, pid, local_port, remote: (v4, to) };
+        let (accept, drop) = (|| PacketDecision::Verdict(nfq::Verdict::Accept), nfq::Verdict::Drop);
+        let recheck = |connects: &mut Connects, to, remote| {
+            let decision = connects.recheck(accept(), flow(to), (inode, std::process::id()), remote, &rules, &mut PidCache::new());
+            matches!(decision, PacketDecision::Verdict(verdict) if verdict == drop)
+        };
+        let refused = |connect, to, remote| {
+            let recent = [(std::time::Instant::now(), connect)].into();
+            recheck(&mut Connects { recent, ..Connects::default() }, to, remote)
+        };
+        let direct = Some((v4, port));
+
+        assert!(!refused(connect(holder.id(), 0, port), port, direct), "no rule for it");
+        block(true);
+        assert!(refused(connect(holder.id(), 0, port), port, direct));
+        assert!(refused(connect(holder.id(), flow(port).1, port), port, direct), "bound before it connected");
+        assert!(refused(connect(holder.id(), 0, port), 9, None), "a NAT rule changed the packet's address");
+        assert!(!refused(connect(holder.id(), 0, 9), port, direct), "connected another socket");
+        assert!(!refused(connect(holder.id(), 0, 9), 9, None), "connected another socket");
+        assert!(!refused(connect(holder.id(), 9, port), port, direct), "bound another socket");
+        assert!(!refused(connect(bystander.id(), 0, port), port, direct), "does not have the socket");
+        assert!(!refused(connect(std::process::id(), 0, port), port, direct), "its owner connected it");
+        assert!(!recheck(&mut Connects::default(), port, direct), "holding it is not connecting it");
+
+        // the packet comes again after the program that connected is gone
+        let recent = [(std::time::Instant::now(), connect(holder.id(), 0, port))].into();
+        let mut connects = Connects { recent, ..Connects::default() };
+        assert!(recheck(&mut connects, port, direct));
+        for child in [&mut holder, &mut bystander] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(recheck(&mut connects, port, direct));
+        assert!(!recheck(&mut connects, 9, Some((v4, 9))));
+        block(false);
+        assert!(!recheck(&mut connects, port, direct));
     }
 
     #[test]
@@ -1559,19 +1765,19 @@ mod packet_tests {
         let (queue, peer) = UnixDatagram::pair().unwrap();
 
         let started = Instant::now();
-        stop.wait_readable(&queue, Some(Duration::from_millis(20)));
+        stop.wait_readable(&queue, std::iter::empty(), Some(Duration::from_millis(20)));
         assert!(started.elapsed() >= Duration::from_millis(20));
 
         peer.send(b"packet").unwrap();
         let started = Instant::now();
-        stop.wait_readable(&queue, None);
+        stop.wait_readable(&queue, std::iter::empty(), None);
         assert!(started.elapsed() < Duration::from_secs(5));
         queue.recv(&mut [0; 16]).unwrap();
 
         let waiter = {
             let stop = stop.clone();
             thread::spawn(move || {
-                stop.wait_readable(&queue, None);
+                stop.wait_readable(&queue, std::iter::empty(), None);
                 stop.requested()
             })
         };
@@ -1580,6 +1786,6 @@ mod packet_tests {
         assert!(waiter.join().unwrap());
         // a stop stays signalled for every later wait
         let (queue, _peer) = UnixDatagram::pair().unwrap();
-        stop.wait_readable(&queue, None);
+        stop.wait_readable(&queue, std::iter::empty(), None);
     }
 }

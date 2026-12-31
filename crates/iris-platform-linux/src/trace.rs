@@ -1,6 +1,7 @@
 //! process ownership for short TCP flows from the kernel's
 //! `sock:inet_sock_set_state` tracepoint
 
+use crate::bpf::{DatagramCounter, DatagramFields};
 use crate::proc;
 use std::collections::HashMap;
 use std::io;
@@ -17,6 +18,8 @@ const PERF_SAMPLE_TID: u64 = 1 << 1;
 const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const DATA_PAGES: usize = 8;
+// enough where only the first datagram of a process in a batch leaves a sample
+const COUNTED_PAGES: usize = 1;
 const STATE_PAGES: usize = 4;
 const CONNECT_PAGES: usize = 2;
 // perf_event_attr flag bit: wake readers by bytes written, not by sample count
@@ -227,6 +230,8 @@ fn state_event() -> io::Result<(u64, String)> {
 
 pub struct DatagramListener {
     rings: Vec<DatagramRing>,
+    /// adds up in the kernel what the rings would be too small for
+    counter: Option<DatagramCounter>,
     exec_rings: Vec<PerfRing>,
     exec_fields: ExecFields,
     exec_paths: HashMap<u32, (String, Instant)>,
@@ -234,8 +239,11 @@ pub struct DatagramListener {
 
 impl DatagramListener {
     pub fn open() -> io::Result<Self> {
-        let mut rings = open_datagram_rings("sock_send_length", true)?;
-        rings.extend(open_datagram_rings("sock_recv_length", false)?);
+        let counter = DatagramCounter::new()
+            .inspect_err(|error| tracing::info!("fast UDP traffic is counted in part: {error}"))
+            .ok();
+        let mut rings = open_datagram_rings("sock_send_length", true, counter.as_ref())?;
+        rings.extend(open_datagram_rings("sock_recv_length", false, counter.as_ref())?);
         let root = trace_root().ok_or_else(|| io::Error::other("tracefs is unavailable"))?;
         let exec = root.join("events/sched/sched_process_exec");
         let exec_id = read_event_id(&exec)?;
@@ -245,6 +253,7 @@ impl DatagramListener {
         let exec_rings = open_event_rings(exec_id, &[], Wakeup::HalfRing, DATA_PAGES)?;
         Ok(Self {
             rings,
+            counter,
             exec_rings,
             exec_fields,
             exec_paths: HashMap::new(),
@@ -275,12 +284,21 @@ impl DatagramListener {
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(30));
         crate::monitor::release_spare(&mut self.exec_paths);
 
-        // a batch holds a sample per datagram, so each sender's path is
+        // a batch can hold a sample per datagram, so each sender's path is
         // looked up once for the batch instead of once per datagram
         let mut totals: HashMap<u32, (u64, u64)> = HashMap::new();
         let mut samples = 0;
+        if let Some(counter) = &self.counter {
+            counter.take(|pid, sent, recv| {
+                totals.insert(pid, (sent, recv));
+                samples += 1;
+            });
+        }
         for source in &mut self.rings {
             samples += source.ring.drain(|sample| {
+                if source.counted {
+                    return;
+                }
                 let Some((pid, raw)) = parse_sample(sample) else {
                     return;
                 };
@@ -313,17 +331,31 @@ struct DatagramRing {
     ring: PerfRing,
     fields: LengthFields,
     sent: bool,
+    /// its bytes are in the counter, and a sample only says there are some
+    counted: bool,
 }
 
-fn open_datagram_rings(name: &str, sent: bool) -> io::Result<Vec<DatagramRing>> {
+fn open_datagram_rings(name: &str, sent: bool, counter: Option<&DatagramCounter>) -> io::Result<Vec<DatagramRing>> {
     let root = trace_root().ok_or_else(|| io::Error::other("tracefs is unavailable"))?;
     let event = root.join("events/sock").join(name);
     let id = read_event_id(&event)?;
     let fields = LengthFields::parse(&std::fs::read_to_string(event.join("format"))?)?;
-    let rings = open_event_rings(id, DATAGRAM_FILTERS, Wakeup::EachSample, DATA_PAGES)?;
+    let open = |pages| open_event_rings(id, DATAGRAM_FILTERS, Wakeup::EachSample, pages);
+    let counted = counter.map(|counter| {
+        let rings = open(COUNTED_PAGES)?;
+        counter.count(&rings[0].fd, &fields.at(), sent).map(|()| rings)
+    });
+    let (rings, counted) = match counted {
+        Some(Ok(rings)) => (rings, true),
+        Some(Err(error)) => {
+            tracing::info!("fast UDP traffic is counted in part: {error}");
+            (open(DATA_PAGES)?, false)
+        }
+        None => (open(DATA_PAGES)?, false),
+    };
     Ok(rings
         .into_iter()
-        .map(|ring| DatagramRing { ring, fields, sent })
+        .map(|ring| DatagramRing { ring, fields, sent, counted })
         .collect())
 }
 
@@ -662,6 +694,12 @@ impl LengthFields {
         })
     }
 
+    fn at(self) -> DatagramFields {
+        let [family, protocol, returned, flags] =
+            [self.family, self.protocol, self.returned, self.flags].map(|field| field.offset as i16);
+        DatagramFields { family, protocol, returned, flags }
+    }
+
     fn bytes(self, raw: &[u8]) -> Option<u64> {
         let family = read_u16(raw, self.family)? as i32;
         if !matches!(family, libc::AF_INET | libc::AF_INET6)
@@ -793,6 +831,7 @@ mod tests {
     // never reach the totals
     #[test]
     fn datagram_listener_counts_udp_bytes_under_its_filter() {
+        let _serial = DATAGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Ok(mut listener) = DatagramListener::open() else {
             return;
         };
@@ -823,6 +862,41 @@ mod tests {
             }
         }
         assert_eq!((sent, recv), (2000, 2000));
+    }
+
+    // the tests of the datagram listener count the bytes of the same process
+    static DATAGRAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn datagram_listener_counts_more_than_its_rings_hold() {
+        let _serial = DATAGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(mut listener) = DatagramListener::open() else {
+            return;
+        };
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(sender.local_addr().unwrap()).unwrap();
+        let exchange = || {
+            for _ in 0..5000 {
+                sender.send(&[7u8; 100]).unwrap();
+                sender.recv(&mut [0u8; 200]).unwrap();
+            }
+        };
+        let mut bytes = Vec::new();
+        exchange();
+        listener.drain(&mut bytes);
+        // and while more comes in
+        std::thread::scope(|scope| {
+            let more = scope.spawn(exchange);
+            while !more.is_finished() {
+                listener.drain(&mut bytes);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        listener.drain(&mut bytes);
+        let mine = bytes.iter().filter(|total| total.pid == std::process::id());
+        let (sent, recv) = mine.fold((0, 0), |(sent, recv), total| (sent + total.sent, recv + total.recv));
+        // a report in the moment its total is taken can be lost
+        assert!(sent > 990_000 && recv > 990_000, "{sent} {recv}");
     }
 
     // one test floods the TCP state tracepoint, which fills every listener's

@@ -10,6 +10,7 @@
 //! packet stays queued until the user allows or blocks it.
 //! this type is named `Wfp` to match the Windows firewall seam the service calls.
 
+use crate::bpf::{SocketUser, SocketUsers};
 use crate::proc::PidCache;
 use crate::sockets;
 use crate::trace::{Connect, ConnectListener};
@@ -242,6 +243,18 @@ impl RuleMap {
                 Direction::Inbound => self.inbound.remove(&key),
             };
         }
+    }
+
+    /// an app of this name that the rules stop from connecting to `remote`. the
+    /// kernel names a thread after the file it runs, cut to 15 bytes
+    fn blocked_by_name(&self, name: &[u8; 16], remote: &Endpoint) -> Option<&String> {
+        let len = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+        let called = |key: &str| {
+            let file = key.rsplit('/').next().unwrap_or(key).as_bytes();
+            file[..file.len().min(15)] == name[..len]
+        };
+        let mut apps = self.out.keys().chain(self.scoped.values().map(|rule| &rule.key));
+        apps.find(|key| called(key) && self.lookup(Direction::Outbound, key, remote) == Outcome::Enforce(Enforce::Block))
     }
 
     /// the cap mark for an app's accepted flows, or 0 for none
@@ -628,6 +641,9 @@ fn verdict_loop(
     let mut next_held_scan = std::time::Instant::now();
     let mut connects = Connects::default();
     if dir == Direction::Outbound {
+        connects.users = SocketUsers::open()
+            .inspect_err(|error| tracing::info!("cannot tell who sends on a shared UDP socket: {error}"))
+            .ok();
         connects.listener = ConnectListener::open()
             .inspect_err(|error| tracing::warn!("cannot tell who connects a shared socket: {error}"))
             .ok();
@@ -645,7 +661,7 @@ fn verdict_loop(
             unresolved = known;
             let flows: Vec<PacketFlow> = new.iter().map(|packet: &UnresolvedPacket| packet.flow).collect();
             let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
-            let owners = resolver.look_up(&flows);
+            let owners = resolver.look_up(&flows, connects.users.as_ref());
             let missed = owners.iter().any(Option::is_none);
             for (packet, owner) in new.into_iter().zip(owners) {
                 match owner {
@@ -653,7 +669,10 @@ fn verdict_loop(
                         let decision = decide_for(packet.flow, dir, &rules, &owner.exe);
                         let remote = Some((packet.flow.2, packet.flow.3));
                         let socket = (owner.inode, owner.pid);
-                        let decision = connects.recheck(decision, packet.flow, socket, remote, &rules, &mut resolver.cache);
+                        let decision = match owner.user {
+                            Some(user) => connects.recheck_user(decision, packet.flow, socket, user, &rules),
+                            None => connects.recheck(decision, packet.flow, socket, remote, &rules, &mut resolver.cache),
+                        };
                         decisions.push((packet.message, decision));
                     }
                     None => unresolved.push(UnresolvedPacket { looked_up: true, ..packet }),
@@ -694,8 +713,16 @@ fn verdict_loop(
                 let closed_port = dir == Direction::Inbound && resolver.inode_for(local).is_none();
                 if let Some(mut decision) = decision {
                     if let (Direction::Outbound, (Some(inode), Some(pid))) = (dir, resolver.attribution_owner(local)) {
+                        let sockets = connects.users.as_ref().map(|users| (users, sockets::dump_for_attribution()));
+                        let user = sockets.and_then(|(users, sockets)| {
+                            let socket = sockets.iter().find(|socket| socket.inode == inode)?;
+                            resolver.user_of(users, socket.cookie)
+                        });
                         let socket = (inode.into(), pid);
-                        decision = connects.recheck(decision, packet.flow, socket, None, &rules, &mut resolver.cache);
+                        decision = match user {
+                            Some(user) => connects.recheck_user(decision, packet.flow, socket, user, &rules),
+                            None => connects.recheck(decision, packet.flow, socket, None, &rules, &mut resolver.cache),
+                        };
                     }
                     decisions.push((packet.message, decision));
                 } else if closed_port || waited >= std::time::Duration::from_millis(1500) {
@@ -1172,10 +1199,13 @@ fn is_l4(proto: u8) -> bool {
 /// blocked program could connect one that an allowed program handed it
 #[derive(Default)]
 struct Connects {
+    /// tells it for each socket, UDP ones too
+    users: Option<SocketUsers>,
+    /// tells it for a TCP address, where the kernel has no note of the socket
     listener: Option<ConnectListener>,
     /// the last connect of each socket, oldest first
     recent: VecDeque<(std::time::Instant, Connect)>,
-    /// flows dropped for the app that connected them, by socket inode. the kernel
+    /// flows dropped for the app that used the socket, by its inode. the kernel
     /// sends their first packet again for minutes, when that app may be gone
     refused: HashMap<(PacketFlow, u64), (std::time::Instant, String)>,
 }
@@ -1201,9 +1231,37 @@ impl Connects {
     }
 
     /// turn a decision to let a flow through, or to ask about it, into a drop when
-    /// its socket was connected by another process than the one it is attributed
-    /// to, and one the rules block from there. never loosens a decision. `remote`
-    /// is where the socket itself connects to, None if NAT may have changed it
+    /// `user`, the last to use its socket, is another process than the one it is
+    /// attributed to, and one the rules block from there. never loosens a decision
+    fn recheck_user(
+        &mut self,
+        decision: PacketDecision,
+        flow: PacketFlow,
+        (inode, owner): (u64, u32),
+        (user, exe): (SocketUser, Option<String>),
+        rules: &Mutex<RuleMap>,
+    ) -> PacketDecision {
+        if user.pid == owner || matches!(decision, PacketDecision::Verdict(nfq::Verdict::Drop)) {
+            return decision;
+        }
+        // its thread can be called anything, but what it ran was seen the first time
+        if exe.is_none() && self.refused_before(flow, inode, rules) {
+            return PacketDecision::Verdict(nfq::Verdict::Drop);
+        }
+        let remote = remote_of(flow, Direction::Outbound);
+        let map = rules.lock().unwrap_or_else(|error| error.into_inner());
+        let app = match exe {
+            Some(exe) => Some(AppId::from_path(&exe).0)
+                .filter(|key| map.lookup(Direction::Outbound, key, &remote) == Outcome::Enforce(Enforce::Block)),
+            // it was gone before anyone could see what it runs
+            None => map.blocked_by_name(&user.name, &remote).cloned(),
+        };
+        app.map_or(decision, |app| self.refuse(flow, inode, app))
+    }
+
+    /// the same where the last to use the socket is not known: from what was
+    /// refused before, and the TCP connects reported lately. `remote` is where the
+    /// socket itself connects to, None if NAT may have changed it
     fn recheck(
         &mut self,
         decision: PacketDecision,
@@ -1213,19 +1271,14 @@ impl Connects {
         rules: &Mutex<RuleMap>,
         cache: &mut PidCache,
     ) -> PacketDecision {
-        if flow.4 != Protocol::Tcp || matches!(decision, PacketDecision::Verdict(nfq::Verdict::Drop)) {
+        if matches!(decision, PacketDecision::Verdict(nfq::Verdict::Drop)) {
             return decision;
         }
-        let blocked = |key: &str| {
-            let map = rules.lock().unwrap_or_else(|error| error.into_inner());
-            map.lookup(Direction::Outbound, key, &remote_of(flow, Direction::Outbound)) == Outcome::Enforce(Enforce::Block)
-        };
-        let now = std::time::Instant::now();
-        if let Some((seen, key)) = self.refused.get_mut(&(flow, inode)) {
-            if blocked(key) {
-                *seen = now;
-                return PacketDecision::Verdict(nfq::Verdict::Drop);
-            }
+        if self.refused_before(flow, inode, rules) {
+            return PacketDecision::Verdict(nfq::Verdict::Drop);
+        }
+        if flow.4 != Protocol::Tcp {
+            return decision;
         }
         let plain = |(addr, port): (IpAddr, u16)| (addr.to_canonical(), port);
         let mut remote = remote.map(plain);
@@ -1246,7 +1299,7 @@ impl Connects {
                 continue;
             };
             let key = AppId::from_path(&exe).0;
-            if !blocked(&key) || !crate::proc::holds_socket(pid, inode) {
+            if !blocks(rules, &key, flow) || !crate::proc::holds_socket(pid, inode) {
                 continue;
             }
             remote = remote.or_else(|| {
@@ -1254,15 +1307,36 @@ impl Connects {
                 sockets.iter().find(|socket| u64::from(socket.inode) == inode).map(|socket| plain(socket.remote))
             });
             if remote == Some(connected) {
-                self.refused.retain(|_, (seen, _)| now.duration_since(*seen) < std::time::Duration::from_secs(130));
-                if self.refused.len() < 512 {
-                    self.refused.insert((flow, inode), (now, key));
-                }
-                return PacketDecision::Verdict(nfq::Verdict::Drop);
+                return self.refuse(flow, inode, key);
             }
         }
         decision
     }
+
+    /// whether this flow was dropped for an app that the rules still block from there
+    fn refused_before(&mut self, flow: PacketFlow, inode: u64, rules: &Mutex<RuleMap>) -> bool {
+        match self.refused.get_mut(&(flow, inode)) {
+            Some((seen, app)) if blocks(rules, app, flow) => {
+                *seen = std::time::Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn refuse(&mut self, flow: PacketFlow, inode: u64, app: String) -> PacketDecision {
+        let now = std::time::Instant::now();
+        self.refused.retain(|_, (seen, _)| now.duration_since(*seen) < std::time::Duration::from_secs(130));
+        if self.refused.len() < 512 {
+            self.refused.insert((flow, inode), (now, app));
+        }
+        PacketDecision::Verdict(nfq::Verdict::Drop)
+    }
+}
+
+fn blocks(rules: &Mutex<RuleMap>, app: &str, flow: PacketFlow) -> bool {
+    let map = rules.lock().unwrap_or_else(|error| error.into_inner());
+    map.lookup(Direction::Outbound, app, &remote_of(flow, Direction::Outbound)) == Outcome::Enforce(Enforce::Block)
 }
 
 /// the process a socket was attributed to
@@ -1270,6 +1344,8 @@ struct SocketOwner {
     exe: String,
     pid: u32,
     inode: u64,
+    /// who last used the socket, and the program it runs unless it is gone
+    user: Option<(SocketUser, Option<String>)>,
 }
 
 /// resolves a packet's local endpoint to the owning executable
@@ -1339,7 +1415,7 @@ impl Resolver {
 
     /// the processes behind outbound flows, from the sockets that sent them. an
     /// answer is for its own flow alone and never names the app of another packet
-    fn look_up(&mut self, flows: &[PacketFlow]) -> Vec<Option<SocketOwner>> {
+    fn look_up(&mut self, flows: &[PacketFlow], users: Option<&SocketUsers>) -> Vec<Option<SocketOwner>> {
         self.refresh_if_stale(std::time::Duration::from_secs(1));
         let sockets = sockets::dump_for_flows(flows);
         let (tcp, udp): (Vec<_>, Vec<_>) = sockets.iter().partition(|socket| socket.is_tcp());
@@ -1355,6 +1431,14 @@ impl Resolver {
             })
             .map(|inode| inode.map(u64::from))
             .collect();
+        // the search below takes milliseconds, and a program may be gone by then
+        let users: Vec<_> = inodes
+            .iter()
+            .map(|inode| {
+                let socket = sockets.iter().find(|socket| Some(u64::from(socket.inode)) == *inode)?;
+                self.user_of(users?, socket.cookie)
+            })
+            .collect();
         let unowned = inodes.iter().flatten().filter(|inode| !self.owners.contains_key(inode)).copied().collect();
         let hints = self.owners.values().chain(&self.connecting).copied();
         let found = crate::proc::find_owners(unowned, hints);
@@ -1367,12 +1451,18 @@ impl Resolver {
         self.owners.extend(found);
         inodes
             .into_iter()
-            .map(|inode| {
+            .zip(users)
+            .map(|(inode, user)| {
                 let inode = inode?;
                 let pid = *self.owners.get(&inode)?;
-                Some(SocketOwner { exe: self.cache.resolve(pid)?, pid, inode })
+                Some(SocketOwner { exe: self.cache.resolve(pid)?, pid, inode, user })
             })
             .collect()
+    }
+
+    fn user_of(&mut self, users: &SocketUsers, cookie: u64) -> Option<(SocketUser, Option<String>)> {
+        let user = users.last(cookie)?;
+        Some((user, self.cache.resolve(user.pid)))
     }
 
     /// dump the sockets and look up the owner of each. a packet waits on this,
@@ -1415,10 +1505,11 @@ mod packet_tests {
         portless_verdict, publish_attribution, ruleset, table_script, Connects, Enforce, Outcome,
         PacketDecision, PendingConnection, Resolver, RuleMap, Stop, Wfp, QUEUE_IN, QUEUE_OUT,
     };
+    use crate::bpf::SocketUser;
     use crate::proc::PidCache;
     use crate::sockets::SockInfo;
     use crate::trace::Connect;
-    use iris_core::{AppId, Direction, Endpoint, FirewallMode, Protocol, RuleScope};
+    use iris_core::{AppId, Direction, Endpoint, FirewallMode, PortRange, Protocol, RuleScope};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{mpsc, Arc, Mutex};
@@ -1695,7 +1786,7 @@ mod packet_tests {
             // the ports are taken, by sockets of the other protocol
             udp_flow(remote.port()),
             (v4, udp_port, v4, remote.port(), Protocol::Tcp),
-        ]);
+        ], None);
         let this = std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy().into_owned();
         let named: Vec<bool> = apps.iter().map(|app| app.as_ref().is_some_and(|app| app.exe == this)).collect();
         assert_eq!(named, [true, true, false, false, false, false]);
@@ -1764,6 +1855,40 @@ mod packet_tests {
         assert!(!recheck(&mut connects, 9, Some((v4, 9))));
         block(false);
         assert!(!recheck(&mut connects, port, direct));
+    }
+
+    #[test]
+    fn a_socket_a_blocked_program_used_is_refused_also_once_that_is_gone() {
+        let rules = Mutex::new(RuleMap::default());
+        for (id, app, action) in [(1, "/usr/bin/a-blocked-program", Enforce::Block), (2, "/usr/bin/allowed", Enforce::Allow)] {
+            rules.lock().unwrap().insert(id, app.into(), Direction::Outbound, RuleScope::default(), action);
+        }
+        let scope = RuleScope { ports: Some(PortRange { start: 443, end: 443 }), ..RuleScope::default() };
+        rules.lock().unwrap().insert(3, "/usr/bin/no-web".into(), Direction::Outbound, scope, Enforce::Block);
+        let refused = |pid, exe: Option<&str>, called: &str, port| {
+            let flow = (IpAddr::from([10, 0, 0, 1]), 40000, IpAddr::from([10, 0, 0, 2]), port, Protocol::Udp);
+            let mut name = [0; 16];
+            name[..called.len()].copy_from_slice(called.as_bytes());
+            let user = (SocketUser { pid, name }, exe.map(str::to_owned));
+            let mut connects = Connects::default();
+            let accept = || PacketDecision::Verdict(nfq::Verdict::Accept);
+            let first = connects.recheck_user(accept(), flow, (1, 7), user, &rules);
+            let renamed = (SocketUser { pid, name: *b"a worker thread\0" }, None);
+            let gone = connects.recheck_user(accept(), flow, (1, 7), renamed, &rules);
+            let again = connects.recheck(accept(), flow, (1, 7), None, &rules, &mut PidCache::new());
+            let refused = [first, gone, again].map(|decision| matches!(decision, PacketDecision::Verdict(nfq::Verdict::Drop)));
+            assert_eq!(refused, [refused[0]; 3], "the same packet again, once its user is gone or nobody knows it");
+            refused[0]
+        };
+        assert!(refused(8, Some("/usr/bin/a-blocked-program"), "a thread", 443));
+        assert!(!refused(7, Some("/usr/bin/a-blocked-program"), "a-blocked-progr", 443), "its owner used it");
+        assert!(!refused(8, Some("/usr/bin/allowed"), "a-blocked-progr", 443));
+        assert!(refused(8, None, "a-blocked-progr", 443));
+        assert!(refused(8, None, "no-web", 443));
+        assert!(!refused(8, None, "no-web", 53));
+        for called in ["allowed", "unknown", "a-blocked", ""] {
+            assert!(!refused(8, None, called, 443), "{called}");
+        }
     }
 
     #[test]

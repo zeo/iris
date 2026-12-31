@@ -10,6 +10,8 @@
 #[cfg(target_os = "linux")]
 mod adapters;
 #[cfg(target_os = "linux")]
+mod bpf;
+#[cfg(target_os = "linux")]
 mod conn;
 #[cfg(target_os = "linux")]
 mod ct;

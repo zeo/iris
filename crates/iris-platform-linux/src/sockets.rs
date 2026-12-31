@@ -925,11 +925,10 @@ mod tests {
             assert!(combined[first_v6..].iter().all(|socket| socket.local.0.is_ipv6()));
         }
         // the tcp_info counters come back on the single walk too
-        let client = v4_client.local_addr().unwrap();
-        let client = combined
-            .iter()
-            .find(|socket| socket.local == (client.ip(), client.port()))
-            .unwrap();
+        let [local, remote] =
+            [v4_client.local_addr(), v4_client.peer_addr()].map(|end| end.map(|end| (end.ip(), end.port())).unwrap());
+        // another test's connection can have the same port at this end
+        let client = combined.iter().find(|socket| socket.connects(local, remote)).unwrap();
         assert!(client.bytes.is_some());
     }
 }

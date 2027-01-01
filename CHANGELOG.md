@@ -6,11 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-02
+
 ### Changed
 - Only the installed Iris app, or an account with the rule grant, can answer a connection prompt or set the data plan. Any program in the session could before, the one being asked about included.
 - Turning a plugin off, or taking back something it was allowed, stops it at once instead of at the next start of the engine.
 - An update keeps the old version's allow only for the direction you allowed, and only between folders that differ in a version number, so `app1` and `app2` count as two programs.
 - Windows: a signature made with a certificate Windows knows to be revoked no longer counts.
+- Linux: a new connection is let through in about 3 ms instead of 30, and no longer hangs on a quiet machine until the app gives up.
+- Linux: the rules are in force before the history is read, so a long history no longer leaves the first seconds after a start open.
+- Linux: one app that talks to many new hosts, such as a torrent client, costs the engine slightly more CPU, because each sender is now checked.
+- Protect and Activity scroll without laying the page out again.
 
 ### Fixed
 - Linux: lockdown also blocks what is not TCP or UDP, such as ping, and ask mode no longer lets SCTP, DCCP and UDP-Lite through without asking.
@@ -20,6 +26,12 @@ All notable changes to this project are documented here. The format follows
 - Windows: programs on a network share are not opened for their icon or signature, which signed in to that server.
 - Windows: closing a connection from the app no longer works on programs running as administrator or another account, unless the rule grant is on.
 - Windows: setup checks the real Program Files folder before it registers the engine, not the one named in its environment.
+- Linux: a blocked program can no longer get out through a TCP or UDP socket that an allowed one made and handed over. A socket the allowed program had already connected still gets through.
+- Linux: a program started in place of an allowed one is looked up again within 30 seconds instead of keeping its allow for good.
+- Linux: the firewall keeps deciding when another program removes one of its own chains.
+- Linux: fast UDP traffic, such as HTTP/3 and game streams, is counted in full. About half of it could go missing.
+- Linux: short connections are counted again after the computer slept.
+- Searching Protect from far down the list shows the matches instead of a blank list.
 - A plugin can't get around its message limits by reconnecting, a history request is held to 400 days, and `--grant-rules` needs an explicit true or false.
 
 ## [0.4.0] - 2026-12-27

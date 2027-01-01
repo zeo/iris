@@ -22,7 +22,8 @@ use crate::dns::{self, DnsMap};
 use crate::proc::{self, PidCache};
 use crate::sockets::{self, SockInfo};
 use crate::trace::{
-    DatagramBytes, DatagramListener, FlowKey, FlowListener, FlowOwner, OwnerListener,
+    reopen, DatagramBytes, DatagramListener, FlowKey, FlowListener, FlowOwner, OwnerListener,
+    Resumed,
 };
 use iris_core::{AdapterKind, Aggregator, Direction, Endpoint, Protocol};
 use std::collections::{HashMap, HashSet};
@@ -243,6 +244,7 @@ fn accounting_loop(
     // shrink, so one more trim follows a minute after the last
     const SETTLE: Duration = Duration::from_secs(60);
     let mut settle_trim = None;
+    let resumed = Resumed::open().ok();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
@@ -251,9 +253,13 @@ fn accounting_loop(
             tracing::warn!("TCP flow reports stopped: their tracepoint failed");
             flow_listener = None;
         }
-        let flows_complete = flow_listener
+        let mut flows_complete = flow_listener
             .as_mut()
             .is_some_and(|listener| listener.drain(&mut flows));
+        if resumed.as_ref().is_some_and(Resumed::take) {
+            reopen(&mut flow_listener, FlowListener::open);
+            flows_complete = false;
+        }
         opened.clear();
         let mut connecting = Vec::new();
         for flow in flows.drain(..) {
@@ -592,6 +598,7 @@ fn network_event_loop(
     // process changes a connection's state, a socket closes or the monitor
     // stops
     let mut datagrams_flowing = false;
+    let resumed = Resumed::open().ok();
     let EventSources {
         mut owners,
         mut closes,
@@ -631,6 +638,7 @@ fn network_event_loop(
             polls.push(pollfd(sniffer.fd.as_raw_fd()));
         }
         let dns_polls = datagram_polls.end..polls.len();
+        polls.extend(resumed.iter().map(|resumed| pollfd(resumed.fd())));
         let timeout = if datagrams_flowing || wake.is_none() {
             100
         } else {
@@ -690,6 +698,11 @@ fn network_event_loop(
             if sender.send(NetworkEvent::Datagram(datagram)).is_err() {
                 return;
             }
+        }
+
+        if resumed.as_ref().is_some_and(Resumed::take) {
+            reopen(&mut owners, OwnerListener::open);
+            reopen(&mut datagrams, DatagramListener::open);
         }
 
         while let Some(listener) = closes.as_mut() {

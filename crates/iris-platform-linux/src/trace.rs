@@ -416,6 +416,56 @@ enum Wakeup {
     HalfRing,
 }
 
+/// tells when the machine was suspended. the kernel takes the event of every CPU
+/// that suspending turns off out of use and never puts it back, so the listeners
+/// here have to be opened again. a clock that was set looks the same
+pub struct Resumed {
+    timer: std::fs::File,
+}
+
+impl Resumed {
+    pub fn open() -> io::Result<Self> {
+        // SAFETY: timerfd_create takes no pointers; a valid fd is owned from here on
+        let fd = unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just returned by timerfd_create and nothing else owns it
+        let timer = unsafe { OwnedFd::from_raw_fd(fd) };
+        // never due, but a resume or a set clock ends the wait for it
+        let mut due: libc::itimerspec = unsafe { std::mem::zeroed() };
+        due.it_value.tv_sec = libc::time_t::MAX;
+        let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+        // SAFETY: due is a live itimerspec, and the old value is not asked for
+        if unsafe { libc::timerfd_settime(fd, flags, &due, std::ptr::null_mut()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { timer: timer.into() })
+    }
+
+    /// readable once the machine is back
+    pub fn fd(&self) -> RawFd {
+        self.timer.as_raw_fd()
+    }
+
+    /// whether the machine was suspended since this was last asked
+    pub fn take(&self) -> bool {
+        use std::io::Read;
+        let waited = (&self.timer).read(&mut [0; 8]);
+        waited.is_err_and(|error| error.raw_os_error() == Some(libc::ECANCELED))
+    }
+}
+
+/// replace a listener that is in use with a new one, or keep what is left of it
+pub fn reopen<T>(listener: &mut Option<T>, open: impl FnOnce() -> io::Result<T>) {
+    if listener.is_some() {
+        match open() {
+            Ok(opened) => *listener = Some(opened),
+            Err(error) => tracing::warn!("kernel reports are incomplete after a suspend: {error}"),
+        }
+    }
+}
+
 struct PerfRing {
     fd: OwnedFd,
     mapping: *mut u8,
@@ -862,6 +912,21 @@ mod tests {
             }
         }
         assert_eq!((sent, recv), (2000, 2000));
+    }
+
+    #[test]
+    fn a_listener_is_opened_again_only_while_it_is_in_use() {
+        let resumed = Resumed::open().unwrap();
+        assert!(!resumed.take() && !resumed.take(), "nobody suspended the machine");
+
+        let mut listener = Some(1);
+        reopen(&mut listener, || Ok(2));
+        assert_eq!(listener, Some(2));
+        reopen(&mut listener, || Err(io::Error::other("no")));
+        assert_eq!(listener, Some(2), "the CPU that stayed on still reports to it");
+        let mut failed: Option<i32> = None;
+        reopen(&mut failed, || Ok(3));
+        assert_eq!(failed, None);
     }
 
     // the tests of the datagram listener count the bytes of the same process

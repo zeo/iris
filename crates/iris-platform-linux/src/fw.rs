@@ -13,7 +13,7 @@
 use crate::bpf::{SocketUser, SocketUsers};
 use crate::proc::PidCache;
 use crate::sockets;
-use crate::trace::{Connect, ConnectListener};
+use crate::trace::{reopen, Connect, ConnectListener, Resumed};
 use iris_core::{
     AppId, Direction, Endpoint, EngineError, EngineResult, FirewallMode, Protocol, RuleAction,
     RuleScope,
@@ -648,6 +648,7 @@ fn verdict_loop(
             .inspect_err(|error| tracing::warn!("cannot tell who connects a shared socket: {error}"))
             .ok();
     }
+    let resumed = connects.listener.as_ref().and_then(|_| Resumed::open().ok());
     tracing::info!("firewall verdict thread on queue {queue} ready");
     while !stop.requested() {
         // a connect is reported before its packet is sent, so this has those of
@@ -862,10 +863,14 @@ fn verdict_loop(
                     .then(|| next_look.saturating_duration_since(std::time::Instant::now()));
                 let waiting = !held.is_empty() || !unresolved.is_empty();
                 let recheck = drained_wait(!decisions.is_empty(), turn, waiting);
-                let rings = connects.listener.iter().flat_map(ConnectListener::fds);
+                let rings = connects.listener.iter().flat_map(ConnectListener::fds).chain(resumed.iter().map(Resumed::fd));
                 if !stop.wait_readable(&nfq, rings, recheck) {
                     tracing::warn!("cannot tell who connects a shared socket: the tracepoint failed");
                     connects.listener = None;
+                }
+                if resumed.as_ref().is_some_and(Resumed::take) {
+                    connects.drain();
+                    reopen(&mut connects.listener, ConnectListener::open);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}

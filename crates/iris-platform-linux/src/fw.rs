@@ -824,13 +824,16 @@ fn verdict_loop(
                         }
                     } else if let Some(decision) = decide(flow, dir, &rules, |local| {
                         // a new connection has a socket of its own, on a port that may
-                        // have been another app's until just now. listeners and UDP
-                        // sockets stay, so those the last snapshot listed will do
+                        // have been another app's until just now. a listener stays, so
+                        // the one the last snapshot listed will do
                         if (dir, flow.4) == (Direction::Outbound, Protocol::Tcp) {
                             return None;
                         }
                         let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
                         resolver.refresh_if_stale(std::time::Duration::from_secs(1));
+                        if dir == Direction::Outbound && !connects.sent_by_owner(flow, resolver.attribution_owner(local)) {
+                            return None;
+                        }
                         resolver.cached_exe(local)
                     }) {
                         decisions.push((message, decision));
@@ -1227,6 +1230,22 @@ impl Connects {
             || recent.front().is_some_and(|(seen, _)| now.duration_since(*seen) > std::time::Duration::from_secs(10))
         {
             recent.pop_front();
+        }
+    }
+
+    /// whether a datagram is from the very socket the last snapshot has on its port,
+    /// as far as known last used by the process the snapshot names for it
+    fn sent_by_owner(&self, flow: PacketFlow, owner: (Option<u32>, Option<u32>)) -> bool {
+        let (Some(inode), Some(pid)) = owner else {
+            return false;
+        };
+        let socket = sockets::udp_socket_at((flow.0, flow.1), (flow.2, flow.3));
+        let Some(socket) = socket.filter(|socket| socket.inode == inode) else {
+            return false;
+        };
+        match self.users.as_ref().and_then(|users| users.last(socket.cookie)) {
+            Some(user) => user.pid == pid,
+            None => !self.refused.contains_key(&(flow, inode.into())),
         }
     }
 
@@ -1888,6 +1907,49 @@ mod packet_tests {
         assert!(!refused(8, None, "no-web", 53));
         for called in ["allowed", "unknown", "a-blocked", ""] {
             assert!(!refused(8, None, called, 443), "{called}");
+        }
+    }
+
+    #[test]
+    fn a_listed_udp_socket_stands_for_its_owner_until_another_uses_it() {
+        let v4 = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let peer = std::net::UdpSocket::bind((v4, 0)).unwrap();
+        let to = peer.local_addr().unwrap();
+        // a host without IPv6 still checks the IPv4 half
+        let wildcards = [Ipv4Addr::UNSPECIFIED.into(), IpAddr::from([0u8; 16])];
+        for udp in wildcards.into_iter().filter_map(|addr| std::net::UdpSocket::bind((addr, 0)).ok()) {
+            let port = udp.local_addr().unwrap().port();
+            let mapped = |to: std::net::SocketAddr| match udp.local_addr().unwrap() {
+                std::net::SocketAddr::V4(_) => to,
+                std::net::SocketAddr::V6(_) => (Ipv4Addr::LOCALHOST.to_ipv6_mapped(), to.port()).into(),
+            };
+            let mut resolver = Resolver::new();
+            resolver.refresh_live();
+            let owner = resolver.attribution_owner((v4, port));
+            assert_eq!(owner.1, Some(std::process::id()));
+            let flow = (v4, port, v4, to.port(), Protocol::Udp);
+            let mut connects = Connects { users: crate::bpf::SocketUsers::open().ok(), ..Connects::default() };
+            assert!(connects.sent_by_owner(flow, owner));
+            let since = resolver.attribution_owner((v4, to.port()));
+            assert!(!connects.sent_by_owner(flow, since), "another socket has the port by now");
+            assert!(!connects.sent_by_owner(flow, (None, None)));
+
+            udp.send_to(b"x", mapped(to)).unwrap();
+            assert!(connects.sent_by_owner(flow, owner));
+            // SAFETY: the child only makes system calls before it ends
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                let sent = udp.send_to(b"x", mapped(to));
+                unsafe { libc::_exit(sent.is_err().into()) };
+            }
+            let mut status = 0;
+            assert_eq!((unsafe { libc::waitpid(child, &mut status, 0) }, status), (child, 0));
+            // only root can have the kernel tell
+            assert_eq!(connects.sent_by_owner(flow, owner), connects.users.is_none());
+
+            connects.users = None;
+            connects.refuse(flow, owner.0.unwrap().into(), "/usr/bin/blocked".into());
+            assert!(!connects.sent_by_owner(flow, owner), "sent again after it was refused");
         }
     }
 

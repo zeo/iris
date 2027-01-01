@@ -102,6 +102,25 @@ pub fn dump_for_flows(flows: &[PacketFlow]) -> Vec<SockInfo> {
     out
 }
 
+/// the UDP socket bound to this local end that an answer from `remote` would reach
+pub fn udp_socket_at(local: (IpAddr, u16), remote: (IpAddr, u16)) -> Option<SockInfo> {
+    // the kernel looks for who receives a packet, so the ends are swapped here
+    let id = TcpId { local: remote, remote: local, interface: 0, cookie: NO_COOKIE };
+    let mut request = build_lookup(&id, 1);
+    request[17] = libc::IPPROTO_UDP as u8;
+    let sock = NlSocket::open(NETLINK_INET_DIAG).ok()?;
+    sock.send(&request).ok()?;
+    let mut found = None;
+    let mut reply = [0u8; 1024];
+    sock.recv_queued(&mut reply, 1024, |msg_type, _, payload| {
+        if msg_type == SOCK_DIAG_BY_FAMILY {
+            found = payload.first().and_then(|&family| parse_msg(family, Protocol::Udp, payload));
+        }
+    })
+    .ok()?;
+    found
+}
+
 fn dump_with_tcp_states(tcp_state_mask: u32) -> Vec<SockInfo> {
     let mut out = Vec::new();
     // a TCP dump walks the kernel's whole established hash, however few
@@ -183,7 +202,7 @@ fn dump_one(
     Ok(())
 }
 
-/// one TCP socket to look up: its four-tuple and bound device, and its cookie
+/// one socket to look up: its four-tuple and bound device, and its cookie
 /// once a dump or an earlier lookup has seen it
 #[derive(Clone, Copy)]
 struct TcpId {

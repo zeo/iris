@@ -345,6 +345,24 @@ pub fn find_owners(
     owners
 }
 
+/// the first of `pids`, from the lowest up, to hold each of a few sockets
+pub fn find_among(mut wanted: HashSet<u64>, mut pids: Vec<u32>) -> HashMap<u64, u32> {
+    let mut owners = HashMap::new();
+    pids.sort_unstable();
+    for pid in pids {
+        if wanted.is_empty() {
+            break;
+        }
+        for_each_socket_fd(pid, |_, inode| {
+            if wanted.remove(&inode) {
+                owners.insert(inode, pid);
+            }
+            !wanted.is_empty()
+        });
+    }
+    owners
+}
+
 /// call `visit(pid, fd, inode)` for each socket fd of the processes in `first`,
 /// then of all the others, until it returns false
 fn walk_socket_fds(

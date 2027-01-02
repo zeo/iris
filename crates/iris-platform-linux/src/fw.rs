@@ -257,6 +257,17 @@ impl RuleMap {
         apps.find(|key| called(key) && self.lookup(Direction::Outbound, key, remote) == Outcome::Enforce(Enforce::Block))
     }
 
+    /// the cap mark an outbound flow of this app is let through with, None if it
+    /// is stopped or asks first
+    fn passes(&self, key: &str, remote: &Endpoint) -> Option<u32> {
+        let outcome = self.lookup(Direction::Outbound, key, remote);
+        let passes = match outcome {
+            Outcome::Enforce(action) => action == Enforce::Allow,
+            Outcome::Undecided => self.mode == FirewallMode::Notify,
+        };
+        passes.then(|| self.mark(key))
+    }
+
     /// the cap mark for an app's accepted flows, or 0 for none
     fn mark(&self, key: &str) -> u32 {
         self.marks.get(key).copied().unwrap_or(0)
@@ -662,7 +673,7 @@ fn verdict_loop(
             unresolved = known;
             let flows: Vec<PacketFlow> = new.iter().map(|packet: &UnresolvedPacket| packet.flow).collect();
             let mut resolver = resolver.lock().unwrap_or_else(|error| error.into_inner());
-            let owners = resolver.look_up(&flows, connects.users.as_ref());
+            let owners = resolver.look_up(&flows, connects.users.as_ref(), &rules);
             let missed = owners.iter().any(Option::is_none);
             for (packet, owner) in new.into_iter().zip(owners) {
                 match owner {
@@ -1439,7 +1450,12 @@ impl Resolver {
 
     /// the processes behind outbound flows, from the sockets that sent them. an
     /// answer is for its own flow alone and never names the app of another packet
-    fn look_up(&mut self, flows: &[PacketFlow], users: Option<&SocketUsers>) -> Vec<Option<SocketOwner>> {
+    fn look_up(
+        &mut self,
+        flows: &[PacketFlow],
+        users: Option<&SocketUsers>,
+        rules: &Mutex<RuleMap>,
+    ) -> Vec<Option<SocketOwner>> {
         self.refresh_if_stale(std::time::Duration::from_secs(1));
         let sockets = sockets::dump_for_flows(flows);
         let (tcp, udp): (Vec<_>, Vec<_>) = sockets.iter().partition(|socket| socket.is_tcp());
@@ -1463,10 +1479,23 @@ impl Resolver {
                 self.user_of(users?, socket.cookie)
             })
             .collect();
-        let unowned = inodes.iter().flatten().filter(|inode| !self.owners.contains_key(inode)).copied().collect();
-        let hints = self.owners.values().chain(&self.connecting).copied();
+        let mut unowned: HashSet<u64> =
+            inodes.iter().flatten().filter(|inode| !self.owners.contains_key(inode)).copied().collect();
+        let mut hints: Vec<u32> = self.owners.values().chain(&self.connecting).copied().collect();
+        hints.sort_unstable();
+        hints.dedup();
+        let used = flows.iter().zip(&inodes).zip(&users).filter_map(|((flow, inode), user)| {
+            let pid = user.as_ref().map(|(user, _)| user.pid);
+            Some((*flow, (*inode).filter(|inode| unowned.contains(inode))?, pid))
+        });
+        let (sought, holders) = self.likely_holders(used.collect(), &hints, rules);
+        // an answer for these remotes alone, so it is not kept for other flows
+        let mut passing = crate::proc::find_among(sought.keys().copied().collect(), holders);
+        // another program holds it too, and the whole search says which one counts
+        passing.retain(|inode, pid| sought[inode] == *pid);
+        unowned.retain(|inode| !passing.contains_key(inode));
         let found = crate::proc::find_owners(unowned, hints);
-        for &pid in found.values() {
+        for &pid in passing.values().chain(found.values()) {
             if !self.connecting.contains(&pid) {
                 self.connecting.truncate(31);
                 self.connecting.push_front(pid);
@@ -1478,10 +1507,41 @@ impl Resolver {
             .zip(users)
             .map(|(inode, user)| {
                 let inode = inode?;
-                let pid = *self.owners.get(&inode)?;
+                let pid = *passing.get(&inode).or_else(|| self.owners.get(&inode))?;
                 Some(SocketOwner { exe: self.cache.resolve(pid)?, pid, inode, user })
             })
             .collect()
+    }
+
+    /// the sockets in `used` whose last user is let through, with that user, and the
+    /// processes to look for them in: those users, and each one a search of all
+    /// `hints` would come to sooner, unless the rules let it through the same way.
+    /// naming such a process for the packet or naming the user makes no difference
+    fn likely_holders(
+        &mut self,
+        used: Vec<(PacketFlow, u64, Option<u32>)>,
+        hints: &[u32],
+        rules: &Mutex<RuleMap>,
+    ) -> (HashMap<u64, u32>, Vec<u32>) {
+        let apps: Vec<(u32, Option<String>)> =
+            hints.iter().map(|&pid| (pid, self.cache.resolve(pid).map(|exe| AppId::from_path(&exe).0))).collect();
+        let map = rules.lock().unwrap_or_else(|error| error.into_inner());
+        let (mut sought, mut other) = (HashMap::new(), HashSet::new());
+        let mut holders = HashSet::new();
+        for (flow, inode, user) in used {
+            let remote = remote_of(flow, Direction::Outbound);
+            let passes = |app: &Option<String>| map.passes(app.as_ref()?, &remote);
+            let user = user.and_then(|pid| hints.binary_search(&pid).ok());
+            let Some((user, mark)) = user.and_then(|user| Some((user, passes(&apps[user].1)?))) else {
+                other.insert(inode);
+                continue;
+            };
+            sought.insert(inode, apps[user].0);
+            holders.insert(apps[user].0);
+            holders.extend(apps[..user].iter().filter(|(_, app)| passes(app) != Some(mark)).map(|(pid, _)| *pid));
+        }
+        sought.retain(|inode, _| !other.contains(inode));
+        (sought, holders.into_iter().collect())
     }
 
     fn user_of(&mut self, users: &SocketUsers, cookie: u64) -> Option<(SocketUser, Option<String>)> {
@@ -1810,11 +1870,83 @@ mod packet_tests {
             // the ports are taken, by sockets of the other protocol
             udp_flow(remote.port()),
             (v4, udp_port, v4, remote.port(), Protocol::Tcp),
-        ], None);
+        ], None, &Mutex::default());
         let this = std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy().into_owned();
         let named: Vec<bool> = apps.iter().map(|app| app.as_ref().is_some_and(|app| app.exe == this)).collect();
         assert_eq!(named, [true, true, false, false, false, false]);
         assert_eq!(apps.iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn a_process_is_only_left_out_of_a_search_when_it_would_change_nothing() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        let v4 = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let socket = std::net::UdpSocket::bind((v4, 0)).unwrap();
+        let inode = std::fs::metadata(format!("/proc/self/fd/{}", socket.as_raw_fd())).unwrap().ino();
+        let shared = || Stdio::from(OwnedFd::from(socket.try_clone().unwrap()));
+        let mut children = [
+            Command::new("sleep").arg("60").stdin(shared()).spawn().unwrap(),
+            Command::new("tail").args(["-f", "/dev/null"]).stdin(shared()).spawn().unwrap(),
+        ];
+        let program = |pid| AppId::from_path(&crate::proc::image_path_of(pid).unwrap()).0;
+        let this = program(std::process::id());
+        let started = std::time::Instant::now();
+        while children.iter().any(|child| program(child.id()) == this) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut hints = children.each_ref().map(|child| child.id());
+        hints.sort_unstable();
+        let [(before, before_app), (user, user_app)] = hints.map(|pid| (pid, program(pid)));
+        let flow = (v4, 40000, v4, 443, Protocol::Udp);
+        let holders = |user: u32, set: &dyn Fn(&mut RuleMap)| {
+            let rules = Mutex::new(RuleMap::default());
+            set(&mut rules.lock().unwrap());
+            let (sought, mut holders) = Resolver::new().likely_holders(vec![(flow, inode, Some(user))], &hints, &rules);
+            holders.sort_unstable();
+            let found = crate::proc::find_among(sought.into_keys().collect(), holders.clone()).get(&inode).copied();
+            (holders, found)
+        };
+        let rule = |map: &mut RuleMap, id, app: &String, action| {
+            map.insert(id, app.clone(), Direction::Outbound, RuleScope::default(), action);
+        };
+        let allow_both = |map: &mut RuleMap| {
+            rule(map, 1, &before_app, Enforce::Allow);
+            rule(map, 2, &user_app, Enforce::Allow);
+        };
+        let both = (vec![before, user], Some(before));
+
+        assert_eq!(holders(user, &allow_both), (vec![user], Some(user)));
+        assert_eq!(holders(user, &|map| map.mode = FirewallMode::Notify), (vec![user], Some(user)));
+        assert_eq!(holders(user, &|map| rule(map, 2, &user_app, Enforce::Allow)), both, "the first one asks");
+        assert_eq!(
+            holders(user, &|map| {
+                allow_both(map);
+                let scope = RuleScope { protocol: Some(Protocol::Udp), ..RuleScope::default() };
+                map.insert(3, before_app.clone(), Direction::Outbound, scope, Enforce::Block);
+            }),
+            both,
+            "the first one is blocked from there"
+        );
+        assert_eq!(
+            holders(user, &|map| {
+                allow_both(map);
+                map.marks.insert(before_app.clone(), 7);
+            }),
+            both,
+            "the first one has a speed limit"
+        );
+        // the whole search is for a user that is stopped or asks, or that is not among the first
+        let none = (vec![], None);
+        assert_eq!(holders(user, &|_| ()), none);
+        assert_eq!(holders(user, &|map| rule(map, 2, &user_app, Enforce::Block)), none);
+        assert_eq!(holders(std::process::id(), &|map| rule(map, 3, &this, Enforce::Allow)), none);
+        for child in &mut children {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
     }
 
     #[test]
